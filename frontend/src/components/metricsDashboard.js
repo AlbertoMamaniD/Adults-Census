@@ -40,15 +40,14 @@ export function renderMetricsDashboard(containerId) {
     </div>
 
     <div>
-      <div class="card-header" style="margin-bottom: 1.25rem; padding-bottom: 0.75rem;">
-        <div>
-          <h2>Indicadores Clave de Desempeño Crediticio (KPIs)</h2>
+      <div class="card-header" style="margin-bottom: 1.25rem; padding-bottom: 0.75rem; gap: 1rem; flex-wrap: wrap;">
+        <div style="min-width: 0; flex: 1 1 18rem;">
+          <h2>Indicadores Clave de Desempeño (KPIs)</h2>
           <p class="text-muted" style="font-size: var(--font-size-sm); margin: 0;">
             Evaluación en vivo del modelo <strong id="metrics-active-version-inline">--</strong> bajo CRISP-ML(Q).
           </p>
         </div>
         <div class="model-switcher-bar">
-          <label for="model-version-selector" class="sr-only" style="font-size: 0.78rem; font-weight: 600; color: var(--color-primary-700);">Versión:</label>
           <select id="model-version-selector" class="history-filter-select" aria-label="Seleccionar versión de modelo para activar">
             <option value="">Cargando versiones...</option>
           </select>
@@ -317,7 +316,7 @@ export async function loadModelVersionsList(container) {
       } else {
         selector.innerHTML = activatable
           .map((v) => {
-            const label = `${v.model_version} — MCC ${Number(v.metrics?.mcc ?? 0).toFixed(4)} | θ=${Number(v.threshold).toFixed(2)}${v.is_serving ? ' (ACTIVO)' : ''}`;
+            const label = `${v.model_version} · MCC ${Number(v.metrics?.mcc ?? 0).toFixed(4)} · θ=${Number(v.threshold).toFixed(2)}${v.is_serving ? ' (ACTIVO)' : ''}`;
             return `<option value="${escapeHtml(v.model_version)}" ${v.is_serving ? 'selected' : ''}>${escapeHtml(label)}</option>`;
           })
           .join('');

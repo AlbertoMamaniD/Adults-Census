@@ -42,7 +42,7 @@ export function renderNavbar(containerId) {
           </button>
           <button type="button" class="nav-tab-btn" data-tab="history">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 14 14"></polyline></svg>
-            Auditoría Bancaria
+            Auditoría y Validación
           </button>
           <button type="button" class="nav-tab-btn" data-tab="retrain">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
