@@ -47,7 +47,7 @@ export function renderHistoryTable(containerId) {
     container.dataset = {};
   }
   container.dataset.offset = '0';
-  container.dataset.filterSource = 'all';
+  container.dataset.filterSource = 'prediction';
   container.dataset.filterValidation = 'all';
 
   if (typeof window !== 'undefined' && !container.__hasLogoutListener) {
@@ -79,26 +79,35 @@ export function renderHistoryTable(containerId) {
         <div>
           <h2 class="card-title">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 14 14"></polyline></svg>
-            Auditoría y Validación de Registros en Base de Datos
+            Panel de Validación Manual y Auditoría (IA vs REAL)
           </h2>
-          <p class="card-subtitle" style="margin: 0;">Asigne el resultado REAL a mano sobre las predicciones de IA para habilitarlas en futuros reentrenamientos.</p>
+          <p class="card-subtitle" style="margin: 0;">El encargado revisa aquí cada predicción de la IA e ingresa el resultado REAL manualmente para habilitarla al reentrenamiento.</p>
         </div>
         <div class="history-filters">
           <select id="history-filter-source" class="history-filter-select" aria-label="Filtrar por origen">
-            <option value="all">Origen: Todos</option>
-            <option value="prediction">Solo Predicciones IA</option>
-            <option value="csv_upload">Solo Cargas CSV</option>
+            <option value="prediction" selected>Origen: Predicciones IA</option>
+            <option value="all">Origen: Todos (IA + CSV)</option>
+            <option value="csv_upload">Origen: Solo Cargas CSV</option>
           </select>
           <select id="history-filter-validation" class="history-filter-select" aria-label="Filtrar por estado de validación real">
-            <option value="all">Resultado REAL: Todos</option>
+            <option value="all">Estado REAL: Todos</option>
             <option value="pending">Pendientes de Validar</option>
-            <option value="validated">Con Resultado REAL</option>
+            <option value="validated">Ya Validados (REAL)</option>
           </select>
           <button type="button" id="btn-refresh-history" class="btn btn-secondary btn-sm">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
             Refrescar
           </button>
         </div>
+      </div>
+
+      <!-- Accesos rápidos del Panel de Validación Manual -->
+      <div class="validation-quick-tabs" id="validation-quick-tabs">
+        <button type="button" class="quick-tab-btn active" data-preset="ai_all">Predicciones IA (Validar)</button>
+        <button type="button" class="quick-tab-btn" data-preset="ai_pending">Solo Pendientes de Validar</button>
+        <button type="button" class="quick-tab-btn" data-preset="ai_validated">Ya Validadas a Mano</button>
+        <button type="button" class="quick-tab-btn" data-preset="csv_only">Cargas CSV</button>
+        <button type="button" class="quick-tab-btn" data-preset="all">Todo en BD</button>
       </div>
 
       <!-- Estado No Autenticado -->
@@ -156,7 +165,42 @@ export function renderHistoryTable(containerId) {
   const btnLoginHistory = container.querySelector('#btn-login-history');
   const filterSource = container.querySelector('#history-filter-source');
   const filterValidation = container.querySelector('#history-filter-validation');
+  const quickTabs = container.querySelector('#validation-quick-tabs');
   const tbody = container.querySelector('#history-tbody');
+
+  function syncQuickTabs() {
+    if (!quickTabs) return;
+    const src = container.dataset.filterSource || 'prediction';
+    const val = container.dataset.filterValidation || 'all';
+    let preset = 'all';
+    if (src === 'prediction' && val === 'all') preset = 'ai_all';
+    else if (src === 'prediction' && val === 'pending') preset = 'ai_pending';
+    else if (src === 'prediction' && val === 'validated') preset = 'ai_validated';
+    else if (src === 'csv_upload') preset = 'csv_only';
+    quickTabs.querySelectorAll('.quick-tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-preset') === preset);
+    });
+  }
+
+  quickTabs?.addEventListener('click', (e) => {
+    const btn = e.target.closest ? e.target.closest('button[data-preset]') : null;
+    if (!btn) return;
+    const preset = btn.getAttribute('data-preset');
+    let src = 'all';
+    let val = 'all';
+    if (preset === 'ai_all') { src = 'prediction'; val = 'all'; }
+    else if (preset === 'ai_pending') { src = 'prediction'; val = 'pending'; }
+    else if (preset === 'ai_validated') { src = 'prediction'; val = 'validated'; }
+    else if (preset === 'csv_only') { src = 'csv_upload'; val = 'all'; }
+
+    container.dataset.filterSource = src;
+    container.dataset.filterValidation = val;
+    container.dataset.offset = '0';
+    if (filterSource) filterSource.value = src;
+    if (filterValidation) filterValidation.value = val;
+    syncQuickTabs();
+    loadHistory(container, pageLimit, 0, false, true);
+  });
 
   btnRefresh.addEventListener('click', () => {
     const curOff = parseInt(container.dataset.offset || '0', 10);
@@ -167,12 +211,14 @@ export function renderHistoryTable(containerId) {
   filterSource?.addEventListener('change', () => {
     container.dataset.filterSource = filterSource.value;
     container.dataset.offset = '0';
+    syncQuickTabs();
     loadHistory(container, pageLimit, 0, false, true);
   });
 
   filterValidation?.addEventListener('change', () => {
     container.dataset.filterValidation = filterValidation.value;
     container.dataset.offset = '0';
+    syncQuickTabs();
     loadHistory(container, pageLimit, 0, false, true);
   });
 
@@ -337,11 +383,11 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
               <div class="actual-class-cell">
                 <div>${actualBadgeHtml}</div>
                 <div class="actual-class-actions">
-                  <button type="button" class="btn-validate pos ${actualVal === '>50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val=">50K" title="Confirmar resultado REAL como >50K">
-                    &gt;50K
+                  <button type="button" class="btn-validate pos ${actualVal === '>50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val=">50K" title="Guardar resultado REAL como >50K">
+                    ✓ REAL &gt;50K
                   </button>
-                  <button type="button" class="btn-validate neg ${actualVal === '<=50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val="<=50K" title="Confirmar resultado REAL como <=50K">
-                    &lt;=50K
+                  <button type="button" class="btn-validate neg ${actualVal === '<=50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val="<=50K" title="Guardar resultado REAL como <=50K">
+                    ✕ REAL &lt;=50K
                   </button>
                 </div>
               </div>

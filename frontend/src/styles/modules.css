@@ -671,3 +671,36 @@
   font-size: 0.72rem;
   white-space: nowrap;
 }
+
+.validation-quick-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--color-primary-100);
+}
+
+.quick-tab-btn {
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 0.4rem 0.85rem;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--color-primary-200);
+  background-color: var(--color-primary-50);
+  color: var(--color-primary-700);
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.quick-tab-btn:hover {
+  border-color: var(--color-accent-600);
+  color: var(--color-accent-700);
+}
+
+.quick-tab-btn.active {
+  background-color: var(--color-accent-600);
+  border-color: var(--color-accent-600);
+  color: #ffffff;
+}
