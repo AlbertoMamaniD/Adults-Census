@@ -198,8 +198,9 @@ def run_playwright_e2e():
             page.click("button[data-tab='predictor']")
             page.wait_for_selector("#btn-sample-solvent", timeout=5000)
 
-            # Predicción 1: Solvente + confirmar REAL >50K directo en la tarjeta del dictamen
+            # Predicción 1: Solvente (cargar formulario -> confirmar envío con Emitir Dictamen -> confirmar REAL >50K)
             page.click("#btn-sample-solvent")
+            page.click("#btn-predict")
             page.wait_for_selector("#predict-validation-box:not(.hidden)", timeout=10000)
             page.click("#btn-confirm-real-pos")
             page.wait_for_function(
@@ -207,8 +208,9 @@ def run_playwright_e2e():
                 timeout=8000,
             )
 
-            # Predicción 2: Riesgo (se validará en Historial)
+            # Predicción 2: Riesgo (cargar formulario -> enviar con Emitir Dictamen -> se validará en Historial)
             page.click("#btn-sample-risk")
+            page.click("#btn-predict")
             page.wait_for_function(
                 "() => (document.querySelector('#predict-actual-badge')?.textContent || '').includes('Pendiente')",
                 timeout=8000,
