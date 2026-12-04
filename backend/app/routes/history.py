@@ -1,15 +1,24 @@
+import contextlib
 from datetime import datetime, timezone
+import logging
 from typing import List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from app.config import settings
 from app.database.connection import get_db
 from app.database.models import Prediction
 from app.schemas.history import ActualClassUpdateRequest, PredictionHistoryItem
 from app.services.auth_service import get_current_user
-from app.services.dataset_ingestion_service import compute_record_hash
+from app.services.dataset_ingestion_service import (
+    MAX_TOTAL_VALIDATED_ROWS,
+    compute_record_hash,
+    cross_process_validated_write_lock,
+)
 
 router = APIRouter(prefix="", tags=["Historial de Predicciones"])
+logger = logging.getLogger("history_routes")
 
 
 @router.get(
@@ -86,29 +95,63 @@ def update_prediction_actual_class(
     db: Session = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    record = db.query(Prediction).filter(Prediction.id == prediction_id).first()
-    if not record:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Registro de predicción con ID {prediction_id} no encontrado.",
-        )
+    # Qodo PR #7 Findings #2 y #3: Serializar la validación humana con la ingesta CSV
+    # a nivel de base de datos / entre procesos para garantizar cuota global y evitar
+    # carreras de deduplicación cruzada (source='prediction' vs source='csv_upload').
+    dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
+    lock_cm = (
+        contextlib.nullcontext()
+        if dialect_name == "postgresql"
+        else cross_process_validated_write_lock(settings.ARTIFACTS_DIR)
+    )
 
-    record.actual_class = payload.actual_class
-    record.actual_income_usd = round(float(payload.actual_income_usd), 2) if payload.actual_income_usd is not None else None
-    record.validated_at = datetime.now(timezone.utc)
-    if isinstance(record.input_data, dict):
+    with lock_cm:
+        if dialect_name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(742199)"))
+
+        record = db.query(Prediction).filter(Prediction.id == prediction_id).first()
+        if not record:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Registro de predicción con ID {prediction_id} no encontrado.",
+            )
+
+        # Verificar cuota global cuando una predicción sin validar pasa a ser entrenable por primera vez
+        if record.actual_class is None:
+            current_trainable = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
+            if current_trainable >= MAX_TOTAL_VALIDATED_ROWS:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Se alcanzó la cuota global máxima de {MAX_TOTAL_VALIDATED_ROWS:,} registros validados en BD. "
+                        "No se pueden habilitar nuevas validaciones hasta liberar cuota."
+                    ),
+                )
+
+        record.actual_class = payload.actual_class
+        record.actual_income_usd = round(float(payload.actual_income_usd), 2) if payload.actual_income_usd is not None else None
+        record.validated_at = datetime.now(timezone.utc)
+
+        # Qodo PR #7 Finding #7: Nunca preservar un hash antiguo tras cambiar actual_class si falla el recálculo
+        if isinstance(record.input_data, dict):
+            try:
+                record.row_hash = compute_record_hash(record.input_data, payload.actual_class)
+            except Exception:
+                logger.exception(
+                    "Error recalculando row_hash para predicción ID %s tras actualizar actual_class; se limpia el hash previo.",
+                    prediction_id,
+                )
+                record.row_hash = None
+        else:
+            record.row_hash = None
+
         try:
-            record.row_hash = compute_record_hash(record.input_data, payload.actual_class)
-        except Exception:
-            pass
-
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Ya existe un registro idéntico con ese mismo resultado REAL en la base de datos.",
-        )
-    db.refresh(record)
-    return record
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Ya existe un registro idéntico con ese mismo resultado REAL en la base de datos.",
+            )
+        db.refresh(record)
+        return record

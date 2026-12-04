@@ -1,12 +1,16 @@
 import asyncio
 import logging
+import os
 from pathlib import Path
-from typing import Optional, Union
+import time
+from typing import Any, Optional, Tuple, Union
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from sqlalchemy import case, func
+from sqlalchemy import case, func, text
 from sqlalchemy.orm import Session
 
+from app.config import settings
+import app.database.connection as db_connection
 from app.database.connection import SessionLocal, get_db
 from app.database.models import Prediction
 from app.schemas.training import (
@@ -26,12 +30,107 @@ from app.services.retrain_service import emit_progress, run_retrain_pipeline
 router = APIRouter(prefix="", tags=["Entrenamiento y MLOps"])
 logger = logging.getLogger("train_routes")
 
-# Bloqueos concurrentes para coordinar ingesta a BD y reentrenamiento (Qodo Findings #5 y #7)
+# Bloqueos concurrentes en proceso (ruta rápida) + bloqueos entre workers (Qodo PR #7 Finding #6)
 _is_retraining_lock = asyncio.Lock()
 _is_uploading_lock = asyncio.Lock()
 
+PG_RETRAIN_LOCK_KEY = 742200
+PG_UPLOAD_LOCK_KEY = 742201
+
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB límite
 CHUNK_SIZE_BYTES = 1024 * 1024          # 1 MB por chunk de lectura
+
+
+def _acquire_cross_process_lock(lock_name: str, pg_key: int, blocking: bool = False) -> Optional[Tuple[str, Any]]:
+    """
+    Adquiere un bloqueo entre procesos/workers (Qodo PR #7 Finding #6):
+      - En PostgreSQL utiliza advisory lock a nivel de sesión (`pg_try_advisory_lock` / `pg_advisory_lock`).
+      - En SQLite/local utiliza bloqueo de archivo OS (`msvcrt.LK_NBLCK`/`LK_LOCK` o `fcntl.LOCK_NB`/`LOCK_EX`).
+    Retorna un handle liberado por `_release_cross_process_lock` o `None` si no pudo adquirirse sin bloquear.
+    """
+    if db_connection.engine.dialect.name == "postgresql":
+        # AUTOCOMMIT evita mantener sesiones 'idle in transaction' durante cargas o reentrenamientos largos
+        conn = db_connection.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            if blocking:
+                conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": pg_key})
+                return ("pg", (conn, pg_key))
+            acquired = bool(conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": pg_key}).scalar())
+            if acquired:
+                return ("pg", (conn, pg_key))
+            conn.close()
+            return None
+        except Exception:
+            conn.close()
+            raise
+
+    lock_path = settings.ARTIFACTS_DIR / f".{lock_name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if not blocking:
+                        f.close()
+                        return None
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f.fileno(), mode)
+        return ("file", f)
+    except OSError:
+        f.close()
+        return None
+
+
+def _release_cross_process_lock(handle: Optional[Tuple[str, Any]]) -> None:
+    if not handle:
+        return
+    kind, resource = handle
+    if kind == "pg":
+        conn, pg_key = resource
+        try:
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": pg_key})
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    elif kind == "file":
+        f = resource
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
+def _is_cross_process_lock_held(lock_name: str, pg_key: int) -> bool:
+    """Comprueba sin bloquear si otro worker mantiene activo el bloqueo indicado."""
+    probe = _acquire_cross_process_lock(lock_name, pg_key, blocking=False)
+    if probe is None:
+        return True
+    _release_cross_process_lock(probe)
+    return False
 
 
 def _ingest_in_isolated_session(csv_buffer: Union[bytes, bytearray], filename: str) -> dict:
@@ -129,16 +228,14 @@ async def upload_training_dataset(
             detail=f"El nombre del archivo supera el máximo permitido de {MAX_FILENAME_LENGTH} caracteres.",
         )
 
-    # Qodo Finding #7: Rechazar carga si hay un reentrenamiento activo para evitar solapamiento
+    # Qodo Finding #7 y PR #7 #6: Rechazar carga si hay un reentrenamiento activo (en este u otro worker)
     if _is_retraining_lock.locked():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Hay un proceso de reentrenamiento en ejecución. Espere a que finalice antes de cargar nuevos datos.",
         )
 
-    # Qodo Finding #5: Adquirir el lock ANTES de leer el archivo completo en memoria
-    # para que peticiones concurrentes no retengan múltiples buffers de 50 MB simultáneamente
-    # y evitar copias duplicadas pasando el bytearray directamente.
+    # Qodo Finding #5 y PR #7 #6: Adquirir locks en-proceso y entre-workers ANTES de leer el archivo en RAM
     async with _is_uploading_lock:
         if _is_retraining_lock.locked():
             raise HTTPException(
@@ -146,25 +243,45 @@ async def upload_training_dataset(
                 detail="Hay un proceso de reentrenamiento en ejecución. Espere a que finalice antes de cargar nuevos datos.",
             )
 
-        buffer = bytearray()
-        while True:
-            chunk = await file.read(CHUNK_SIZE_BYTES)
-            if not chunk:
-                break
-            buffer.extend(chunk)
-            if len(buffer) > MAX_FILE_SIZE_BYTES:
+        upload_xp_lock = await asyncio.to_thread(
+            _acquire_cross_process_lock, "mlops_upload", PG_UPLOAD_LOCK_KEY, True
+        )
+        if upload_xp_lock is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No se pudo adquirir el bloqueo de carga CSV entre workers. Intente nuevamente.",
+            )
+        try:
+            retrain_active_elsewhere = await asyncio.to_thread(
+                _is_cross_process_lock_held, "mlops_retrain", PG_RETRAIN_LOCK_KEY
+            )
+            if retrain_active_elsewhere:
                 raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="El archivo excede el tamaño máximo permitido de 50 MB.",
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Hay un proceso de reentrenamiento en ejecución en otro worker. Espere a que finalice antes de cargar nuevos datos.",
                 )
 
-        if len(buffer) == 0:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="El archivo proporcionado está vacío (0 bytes).",
-            )
+            buffer = bytearray()
+            while True:
+                chunk = await file.read(CHUNK_SIZE_BYTES)
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                if len(buffer) > MAX_FILE_SIZE_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="El archivo excede el tamaño máximo permitido de 50 MB.",
+                    )
 
-        result = await asyncio.to_thread(_ingest_in_isolated_session, buffer, clean_filename)
+            if len(buffer) == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="El archivo proporcionado está vacío (0 bytes).",
+                )
+
+            result = await asyncio.to_thread(_ingest_in_isolated_session, buffer, clean_filename)
+        finally:
+            await asyncio.to_thread(_release_cross_process_lock, upload_xp_lock)
 
     return UploadDatasetResponse(**result)
 
@@ -212,7 +329,26 @@ async def trigger_retrain(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Hay una carga de dataset CSV en progreso. Espere a que termine antes de iniciar el reentrenamiento.",
             )
+
+        retrain_xp_lock = await asyncio.to_thread(
+            _acquire_cross_process_lock, "mlops_retrain", PG_RETRAIN_LOCK_KEY, False
+        )
+        if retrain_xp_lock is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Ya existe un proceso de reentrenamiento en ejecución en otro worker. Espere a que finalice.",
+            )
+
         try:
+            upload_active_elsewhere = await asyncio.to_thread(
+                _is_cross_process_lock_held, "mlops_upload", PG_UPLOAD_LOCK_KEY
+            )
+            if upload_active_elsewhere:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Hay una carga de dataset CSV en progreso en otro worker. Espere a que termine antes de iniciar el reentrenamiento.",
+                )
+
             # 1. Notificar inicio vía WebSocket
             await emit_progress(
                 "preprocessing",
@@ -287,6 +423,8 @@ async def trigger_retrain(
                 csv_rows_used=result.get("csv_rows_used"),
                 human_validated_rows_used=result.get("human_validated_rows_used"),
             )
+        except HTTPException:
+            raise
         except ValueError as val_err:
             logger.warning(f"Validación de datos en reentrenamiento: {val_err}")
             await emit_progress("error", 0, str(val_err))
@@ -301,3 +439,5 @@ async def trigger_retrain(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error durante el reentrenamiento: {str(e)}",
             )
+        finally:
+            await asyncio.to_thread(_release_cross_process_lock, retrain_xp_lock)

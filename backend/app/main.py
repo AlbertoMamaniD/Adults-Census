@@ -15,6 +15,7 @@ from sqlalchemy import text
 from app.config import settings
 from app.database.connection import Base, engine, SessionLocal
 from app.database.models import ModelRun
+from app.database.pg_migrations import ensure_postgres_schema_migrated
 from app.database.sqlite_migrations import upgrade_sqlite_schema
 from app.routes import auth, history, metrics, predict, train, websocket
 from app.services.ml_service import ml_service
@@ -96,17 +97,27 @@ tags_metadata = [
 async def lifespan(app: FastAPI):
     logger.info("Iniciando servicio FastAPI de Precalificación Crediticia...")
     
-    # 1. Asegurar tablas y migraciones idempotentes si se usa SQLite local o verificar conexión con Supabase
-    try:
-        if settings.DATABASE_URL.startswith("sqlite"):
+    # 1. Asegurar tablas y migraciones idempotentes tanto en SQLite como en PostgreSQL (Qodo PR #7 Finding #1)
+    if settings.DATABASE_URL.startswith("sqlite"):
+        try:
             Base.metadata.create_all(bind=engine)
             upgrade_sqlite_schema(engine)
             logger.info("Tablas locales inicializadas y migradas en SQLite.")
-        else:
+        except Exception as e:
+            logger.warning(f"Aviso de inicialización SQLite en arranque: {e}")
+    else:
+        schema_err: RuntimeError | None = None
+        try:
             with engine.connect() as conn:
                 logger.info("Conexión con Supabase PostgreSQL establecida correctamente.")
-    except Exception as e:
-        logger.warning(f"Aviso de conexión a base de datos en arranque: {e}")
+            ensure_postgres_schema_migrated(engine, settings.REPO_ROOT)
+        except RuntimeError as rt_err:
+            schema_err = rt_err
+        except Exception as e:
+            logger.warning(f"Aviso de conexión a base de datos en arranque: {e}")
+        if schema_err is not None:
+            logger.error(str(schema_err))
+            raise schema_err
 
     # 2. Precargar modelo en memoria y asegurar coherencia referencial en base de datos (Qodo Finding 8)
     try:

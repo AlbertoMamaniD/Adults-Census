@@ -193,4 +193,80 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     assert.equal(unauth.classList.contains('hidden'), false);
     assert.equal(tableWrapper.classList.contains('hidden'), true);
   });
+
+  it('9. predictor debe limpiar validación previa y mostrar #result-error si falla una nueva evaluación (Qodo PR #7 #4)', async () => {
+    const root = new MockElement('section', 'tab-predictor');
+    globalThis.document._registerElement(root);
+    renderPredictor('tab-predictor');
+
+    const form = root.querySelector('#prediction-form');
+    form.checkValidity = () => true;
+    form.reportValidity = () => true;
+    const fields = {
+      age: '45',
+      workclass: 'Private',
+      education_num: '13',
+      marital_status: 'Married-civ-spouse',
+      occupation: 'Exec-managerial',
+      relationship: 'Husband',
+      race: 'White',
+      sex: 'Male',
+      capital_gain: '15000',
+      capital_loss: '0',
+      hours_per_week: '50',
+      native_country: 'United-States',
+    };
+    for (const [k, v] of Object.entries(fields)) {
+      form[k] = { value: v };
+    }
+
+    const originalPredict = apiService.predict;
+    const originalUpdateActual = apiService.updateActualClass;
+    let updateCalled = false;
+    apiService.updateActualClass = async () => {
+      updateCalled = true;
+      return {};
+    };
+
+    try {
+      // 1. Primera evaluación exitosa: habilita la caja de validación humana
+      apiService.predict = async () => ({
+        prediction_id: 77,
+        predicted_class: '>50K',
+        probability: 0.92,
+        threshold_applied: 0.77,
+        latency_ms: 10.5,
+        model_version: 'v_test',
+      });
+      await form.eventListeners.submit[0]({ preventDefault() {} });
+
+      const resultContent = root.querySelector('#result-content');
+      const resultError = root.querySelector('#result-error');
+      const validationBox = root.querySelector('#predict-validation-box');
+      const btnConfirmPos = root.querySelector('#btn-confirm-real-pos');
+      assert.equal(resultContent.classList.contains('hidden'), false);
+      assert.equal(validationBox.classList.contains('hidden'), false);
+      assert.equal(resultError.classList.contains('hidden'), true);
+
+      // 2. Segunda evaluación fallida: oculta el resultado previo y bloquea la validación del ID 77
+      apiService.predict = async () => {
+        throw new Error('Error simulado 500 de inferencia');
+      };
+      await form.eventListeners.submit[0]({ preventDefault() {} });
+
+      assert.equal(resultContent.classList.contains('hidden'), true);
+      assert.equal(validationBox.classList.contains('hidden'), true);
+      assert.equal(resultError.classList.contains('hidden'), false);
+      assert.equal(btnConfirmPos.disabled, true);
+
+      // Incluso si se intenta disparar click en validar, lastPredictionId fue limpiado y no llama al backend
+      if (btnConfirmPos.eventListeners.click) {
+        await btnConfirmPos.eventListeners.click[0]();
+      }
+      assert.equal(updateCalled, false);
+    } finally {
+      apiService.predict = originalPredict;
+      apiService.updateActualClass = originalUpdateActual;
+    }
+  });
 });

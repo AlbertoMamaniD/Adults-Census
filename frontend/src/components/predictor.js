@@ -234,6 +234,13 @@ export function renderPredictor(containerId) {
             </p>
           </div>
 
+          <!-- Estado de Error en Evaluación (Qodo PR #7 Finding #4: distinto al resultado previo) -->
+          <div id="result-error" class="hidden" role="alert" style="text-align: center; padding: 2.5rem 1.25rem; background-color: var(--color-negative-bg); border: 1.5px solid var(--color-negative-border); border-radius: var(--radius-md); color: var(--color-negative);">
+            <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" style="margin: 0 auto 0.75rem;"><circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line></svg>
+            <p style="font-weight: 700; margin-bottom: 0.35rem;">No se pudo emitir el dictamen</p>
+            <p id="result-error-text" style="font-size: var(--font-size-sm); margin: 0; color: var(--color-primary-800);">--</p>
+          </div>
+
           <!-- Estado con Resultados Renderizados -->
           <div id="result-content" class="hidden">
             <div id="decision-banner" class="decision-banner">
@@ -459,6 +466,20 @@ function setupPredictorEvents(container) {
       native_country: form.native_country.value,
     };
 
+    // Qodo PR #7 Finding #4: Limpiar el ID previo y ocultar/deshabilitar controles de validación
+    // al iniciar una nueva evaluación para que un fallo jamás permita validar el dictamen anterior.
+    lastPredictionId = null;
+    const validationBox = container.querySelector('#predict-validation-box');
+    const resultErrorBox = container.querySelector('#result-error');
+    const resultErrorText = container.querySelector('#result-error-text');
+    const resultContentBox = container.querySelector('#result-content');
+    const resultEmptyBox = container.querySelector('#result-empty');
+    if (validationBox) validationBox.classList.add('hidden');
+    if (resultErrorBox) resultErrorBox.classList.add('hidden');
+    if (btnConfirmPos) btnConfirmPos.disabled = true;
+    if (btnConfirmNeg) btnConfirmNeg.disabled = true;
+    if (btnConfirmUsd) btnConfirmUsd.disabled = true;
+
     // Estado cargando
     btnPredict.disabled = true;
     const originalText = btnPredict.innerHTML;
@@ -468,6 +489,11 @@ function setupPredictorEvents(container) {
       const resp = await apiService.predict(payload);
       lastPredictionId = resp.prediction_id || null;
       displayPredictionResult(resp, container);
+      if (lastPredictionId) {
+        if (btnConfirmPos) btnConfirmPos.disabled = false;
+        if (btnConfirmNeg) btnConfirmNeg.disabled = false;
+        if (btnConfirmUsd) btnConfirmUsd.disabled = false;
+      }
       
       // Actualizar estado reactivo del sistema en vivo
       stateService.setSystemStatus(true, resp.model_version, resp.threshold_applied);
@@ -484,6 +510,16 @@ function setupPredictorEvents(container) {
       
       window.showToast?.(`Dictamen emitido: ${resp.predicted_class}`, 'success');
     } catch (err) {
+      lastPredictionId = null;
+      if (resultContentBox) resultContentBox.classList.add('hidden');
+      if (resultEmptyBox) resultEmptyBox.classList.add('hidden');
+      if (validationBox) validationBox.classList.add('hidden');
+      if (resultErrorBox) {
+        if (resultErrorText) {
+          resultErrorText.textContent = err.message || 'Ocurrió un error al consultar el motor de inferencia.';
+        }
+        resultErrorBox.classList.remove('hidden');
+      }
       window.showToast?.(`Error en evaluación: ${err.message}`, 'error');
     } finally {
       btnPredict.disabled = false;
@@ -494,6 +530,7 @@ function setupPredictorEvents(container) {
 
 function displayPredictionResult(res, container) {
   const resultEmpty = container.querySelector('#result-empty');
+  const resultError = container.querySelector('#result-error');
   const resultContent = container.querySelector('#result-content');
   const banner = container.querySelector('#decision-banner');
   const badge = container.querySelector('#decision-badge');
@@ -511,6 +548,7 @@ function displayPredictionResult(res, container) {
   const btnConfirmNeg = container.querySelector('#btn-confirm-real-neg');
 
   resultEmpty.classList.add('hidden');
+  if (resultError) resultError.classList.add('hidden');
   resultContent.classList.remove('hidden');
 
   if (validationBox) {

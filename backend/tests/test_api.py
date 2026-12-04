@@ -1578,6 +1578,116 @@ class TestRobustBackendAPI(unittest.TestCase):
             os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 30_000_000))
             ml_service.load_active_model(target_version=orig_ver, raise_on_missing=False)
 
+    def test_34_pr7_qodo_quota_stale_hash_cross_process_locks_and_pg_guard(self):
+        """Qodo PR #7 (#1, #2, #3, #6, #7): Autocontenido — cuota en validación manual, limpieza de hash fallido, locks cross-process y guard PG."""
+        from unittest.mock import MagicMock, patch
+        from app.routes import history as history_routes
+        from app.routes import train as train_routes
+        from app.database import pg_migrations
+
+        # A. Qodo PR #7 #1: Guard de migración PostgreSQL debe fallar con RuntimeError claro si faltan columnas
+        fake_engine = MagicMock()
+        fake_engine.dialect.name = "postgresql"
+        fake_conn = MagicMock()
+        fake_engine.connect.return_value.__enter__.return_value = fake_conn
+        fake_engine.begin.side_effect = PermissionError("permission denied for table predictions")
+        with patch.object(
+            pg_migrations,
+            "_inspect_pg_schema_gaps",
+            return_value={"predictions_missing": {"actual_class", "validated_at"}},
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                pg_migrations.ensure_postgres_schema_migrated(fake_engine, settings.REPO_ROOT)
+            self.assertIn("migration_evaluacion_final.sql", str(ctx.exception))
+
+        # B. Qodo PR #7 #7: Si compute_record_hash falla al cambiar actual_class, row_hash se limpia a None (no queda obsoleto)
+        created_ids = []
+        try:
+            with SessionLocal() as db:
+                p_rec = Prediction(
+                    model_version="v20261117002816",
+                    input_data={
+                        "age": 43, "workclass": "Private", "education_num": 13,
+                        "marital_status": "Married-civ-spouse", "occupation": "Exec-managerial",
+                        "relationship": "Husband", "race": "White", "sex": "Male",
+                        "capital_gain": 0.0, "capital_loss": 0.0, "hours_per_week": 40,
+                        "native_country": "United-States",
+                    },
+                    predicted_class=">50K",
+                    actual_class=">50K",
+                    row_hash="stale_old_hash_value_0000000000000000000000000000000000000000000",
+                    probability=0.91,
+                    latency_ms=4.0,
+                    source="prediction",
+                )
+                p_unval = Prediction(
+                    model_version="v20261117002816",
+                    input_data=p_rec.input_data,
+                    predicted_class="<=50K",
+                    actual_class=None,
+                    row_hash=None,
+                    probability=0.12,
+                    latency_ms=4.0,
+                    source="prediction",
+                )
+                db.add_all([p_rec, p_unval])
+                db.commit()
+                db.refresh(p_rec)
+                db.refresh(p_unval)
+                created_ids.extend([p_rec.id, p_unval.id])
+
+            with patch.object(history_routes, "compute_record_hash", side_effect=ValueError("hash failure")):
+                r_hash = self.client.patch(
+                    f"/api/v1/history/{p_rec.id}/actual",
+                    json={"actual_class": "<=50K"},
+                    headers=self.auth_headers,
+                )
+            self.assertEqual(r_hash.status_code, 200)
+            with SessionLocal() as db:
+                refreshed = db.query(Prediction).filter(Prediction.id == p_rec.id).first()
+                self.assertEqual(refreshed.actual_class, "<=50K")
+                self.assertIsNone(refreshed.row_hash, "El hash obsoleto debió limpiarse a None al fallar el recálculo")
+
+            # C. Qodo PR #7 #2: Validación manual rechaza con 400 cuando se alcanza MAX_TOTAL_VALIDATED_ROWS
+            with patch.object(history_routes, "MAX_TOTAL_VALIDATED_ROWS", 1):
+                r_quota = self.client.patch(
+                    f"/api/v1/history/{p_unval.id}/actual",
+                    json={"actual_class": ">50K"},
+                    headers=self.auth_headers,
+                )
+            self.assertEqual(r_quota.status_code, 400)
+            self.assertIn("cuota", r_quota.json()["detail"].lower())
+
+            # D. Qodo PR #7 #6: Bloqueo cross-process impide solapamiento upload <-> retrain entre workers
+            xp_upload_handle = train_routes._acquire_cross_process_lock("mlops_upload", train_routes.PG_UPLOAD_LOCK_KEY, blocking=False)
+            self.assertIsNotNone(xp_upload_handle)
+            try:
+                r_ret_blocked = self.client.post("/api/v1/retrain", json={}, headers=self.auth_headers)
+                self.assertEqual(r_ret_blocked.status_code, 409)
+            finally:
+                train_routes._release_cross_process_lock(xp_upload_handle)
+
+            xp_retrain_handle = train_routes._acquire_cross_process_lock("mlops_retrain", train_routes.PG_RETRAIN_LOCK_KEY, blocking=False)
+            self.assertIsNotNone(xp_retrain_handle)
+            try:
+                valid_csv = (
+                    "age,workclass,education_num,marital_status,occupation,relationship,race,sex,hours_per_week,income\n"
+                    "37,Private,13,Married-civ-spouse,Exec-managerial,Husband,White,Male,40,>50K\n"
+                ).encode("utf-8")
+                r_up_blocked = self.client.post(
+                    "/api/v1/train/upload",
+                    files={"file": ("blocked_xp.csv", valid_csv, "text/csv")},
+                    headers=self.auth_headers,
+                )
+                self.assertEqual(r_up_blocked.status_code, 409)
+            finally:
+                train_routes._release_cross_process_lock(xp_retrain_handle)
+        finally:
+            if created_ids:
+                with SessionLocal() as db:
+                    db.query(Prediction).filter(Prediction.id.in_(created_ids)).delete(synchronize_session=False)
+                    db.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,4 @@
+import contextlib
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -5,7 +6,10 @@ import io
 import json
 import logging
 import math
+import os
 from pathlib import Path
+import threading
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from fastapi import HTTPException, status
@@ -13,9 +17,53 @@ from sqlalchemy import text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database.models import Prediction, TrainingDataset
 
 logger = logging.getLogger("dataset_ingestion_service")
+
+_validated_write_thread_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def cross_process_validated_write_lock(artifacts_dir: Path):
+    """
+    Serializa escrituras en registros validados (ingesta CSV y validación manual)
+    entre hilos y procesos en entornos SQLite/locales (complementando pg_advisory_xact_lock en PostgreSQL).
+    """
+    lock_file = artifacts_dir / ".validated_write.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with _validated_write_thread_lock:
+        f = open(lock_file, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                while True:
+                    try:
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                f.close()
+            except Exception:
+                pass
 
 MAX_DATASET_ROWS = 100_000
 MAX_TOTAL_VALIDATED_ROWS = 200_000
@@ -352,9 +400,14 @@ def ingest_csv_bytes_to_db(csv_bytes: Union[bytes, bytearray], filename: str, db
             detail="El archivo proporcionado está vacío (0 bytes).",
         )
 
-    text_content = _decode_csv_bytes(csv_bytes)
-    lines = text_content.splitlines()
-    first_non_empty = next((ln for ln in lines if ln.strip()), None)
+    # Qodo PR #7 Finding #5: Reutilizar un único StringIO con escaneo perezoso de la primera
+    # línea no vacía (sin materializar `splitlines()` ni duplicar el buffer de texto en RAM).
+    text_stream = io.StringIO(_decode_csv_bytes(csv_bytes))
+    first_non_empty = None
+    for line in text_stream:
+        if line.strip():
+            first_non_empty = line
+            break
     if not first_non_empty:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -362,9 +415,10 @@ def ingest_csv_bytes_to_db(csv_bytes: Union[bytes, bytearray], filename: str, db
         )
 
     delimiter = _detect_delimiter(first_non_empty)
+    text_stream.seek(0)
 
     try:
-        reader = csv.reader(io.StringIO(text_content), delimiter=delimiter)
+        reader = csv.reader(text_stream, delimiter=delimiter)
         raw_headers = None
         for row in reader:
             if any(cell.strip() for cell in row):
@@ -497,89 +551,96 @@ def ingest_csv_bytes_to_db(csv_bytes: Union[bytes, bytearray], filename: str, db
                 detail=f"La columna categórica '{cat_col}' supera la cardinalidad máxima permitida ({MAX_CATEGORICAL_CARDINALITY} valores únicos). Detectados: {len(vals)}.",
             )
 
-    # 2. Comparar hashes candidatos contra todas las filas existentes en la base de datos
-    # En PostgreSQL serializar la ventana lookup->insert entre workers con advisory lock (Qodo Finding #11)
+    # 2 y 3. Serializar lookup -> cuota -> inserción -> commit entre ingesta CSV y validación manual
+    # (pg_advisory_xact_lock en PostgreSQL; cross_process_validated_write_lock en SQLite/local)
     dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
-    if dialect_name == "postgresql":
-        db.execute(text("SELECT pg_advisory_xact_lock(742199)"))
+    write_lock_cm = (
+        contextlib.nullcontext()
+        if dialect_name == "postgresql"
+        else cross_process_validated_write_lock(settings.ARTIFACTS_DIR)
+    )
 
-    existing_hashes: Set[str] = set()
-    candidate_hashes = [c[0] for c in candidates]
-    # En SQLite el límite de parámetros es 999; en PostgreSQL soporta lotes de 5000 para reducir roundtrips de red
-    lookup_batch = HASH_LOOKUP_BATCH_SIZE if dialect_name == "postgresql" else 500
-    for start in range(0, len(candidate_hashes), lookup_batch):
-        batch_hashes = candidate_hashes[start : start + lookup_batch]
-        found = (
-            db.query(Prediction.row_hash)
-            .filter(Prediction.row_hash.in_(batch_hashes))
-            .all()
-        )
-        for (h,) in found:
-            if h:
-                existing_hashes.add(h)
+    with write_lock_cm:
+        if dialect_name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(742199)"))
 
-    ingested_at = datetime.now(timezone.utc)
-    rows_to_insert: List[Dict[str, Any]] = []
-    for row_hash, normalized, actual_class in candidates:
-        if row_hash in existing_hashes:
-            duplicate_rows += 1
-            continue
-        rows_to_insert.append(
-            {
-                "model_version": None,
-                "input_data": normalized,
-                "predicted_class": None,
-                "actual_class": actual_class,
-                "validated_at": ingested_at,
-                "probability": None,
-                "latency_ms": None,
-                "source": "csv_upload",
-                "row_hash": row_hash,
-            }
-        )
+        existing_hashes: Set[str] = set()
+        candidate_hashes = [c[0] for c in candidates]
+        # En SQLite el límite de parámetros es 999; en PostgreSQL soporta lotes de 5000 para reducir roundtrips de red
+        lookup_batch = HASH_LOOKUP_BATCH_SIZE if dialect_name == "postgresql" else 500
+        for start in range(0, len(candidate_hashes), lookup_batch):
+            batch_hashes = candidate_hashes[start : start + lookup_batch]
+            found = (
+                db.query(Prediction.row_hash)
+                .filter(Prediction.row_hash.in_(batch_hashes))
+                .all()
+            )
+            for (h,) in found:
+                if h:
+                    existing_hashes.add(h)
 
-    # Cuota global de registros validados en BD para acotar memoria de entrenamiento (Qodo Finding #5)
-    current_trainable_count = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
-    if current_trainable_count + len(rows_to_insert) > MAX_TOTAL_VALIDATED_ROWS:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"La carga excede la cuota global máxima de {MAX_TOTAL_VALIDATED_ROWS:,} registros validados en BD "
-                f"(actuales: {current_trainable_count:,}, nuevos en lote: {len(rows_to_insert):,})."
-            ),
-        )
+        ingested_at = datetime.now(timezone.utc)
+        rows_to_insert: List[Dict[str, Any]] = []
+        for row_hash, normalized, actual_class in candidates:
+            if row_hash in existing_hashes:
+                duplicate_rows += 1
+                continue
+            rows_to_insert.append(
+                {
+                    "model_version": None,
+                    "input_data": normalized,
+                    "predicted_class": None,
+                    "actual_class": actual_class,
+                    "validated_at": ingested_at,
+                    "probability": None,
+                    "latency_ms": None,
+                    "source": "csv_upload",
+                    "row_hash": row_hash,
+                }
+            )
 
-    # 3. Inserción masiva autoritativa en la tabla predictions (cero archivos en disco)
-    try:
-        actually_inserted = _bulk_insert_predictions(db, rows_to_insert)
-        skipped_on_conflict = max(0, len(rows_to_insert) - actually_inserted)
-        inserted_rows = actually_inserted
-        duplicate_rows += skipped_on_conflict
+        # Cuota global de registros validados en BD para acotar memoria de entrenamiento (Qodo Finding #5)
+        current_trainable_count = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
+        if current_trainable_count + len(rows_to_insert) > MAX_TOTAL_VALIDATED_ROWS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"La carga excede la cuota global máxima de {MAX_TOTAL_VALIDATED_ROWS:,} registros validados en BD "
+                    f"(actuales: {current_trainable_count:,}, nuevos en lote: {len(rows_to_insert):,})."
+                ),
+            )
 
-        db_record = TrainingDataset(
-            filename=clean_filename,
-            row_count=inserted_rows,
-            total_rows=total_rows,
-            inserted_rows=inserted_rows,
-            duplicate_rows=duplicate_rows,
-            invalid_rows=invalid_rows,
-            file_size_bytes=len(csv_bytes),
-            status="processed",
-            notes=f"Ingesta directa en BD (sep='{delimiter}'). Total={total_rows}, Cargadas={inserted_rows}, Duplicadas={duplicate_rows}, Inválidas={invalid_rows}.",
-        )
-        db.add(db_record)
-        db.commit()
-        db.refresh(db_record)
-    except Exception:
-        db.rollback()
-        logger.exception("Error interno al persistir carga CSV '%s' en la base de datos.", clean_filename)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Error interno al almacenar los registros en la base de datos. Consulte los registros de auditoría del servidor.",
-        )
+        # 3. Inserción masiva autoritativa en la tabla predictions (cero archivos en disco)
+        try:
+            actually_inserted = _bulk_insert_predictions(db, rows_to_insert)
+            skipped_on_conflict = max(0, len(rows_to_insert) - actually_inserted)
+            inserted_rows = actually_inserted
+            duplicate_rows += skipped_on_conflict
 
-    total_db_rows = db.query(Prediction).count()
-    trainable_db_rows = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
+            db_record = TrainingDataset(
+                filename=clean_filename,
+                row_count=inserted_rows,
+                total_rows=total_rows,
+                inserted_rows=inserted_rows,
+                duplicate_rows=duplicate_rows,
+                invalid_rows=invalid_rows,
+                file_size_bytes=len(csv_bytes),
+                status="processed",
+                notes=f"Ingesta directa en BD (sep='{delimiter}'). Total={total_rows}, Cargadas={inserted_rows}, Duplicadas={duplicate_rows}, Inválidas={invalid_rows}.",
+            )
+            db.add(db_record)
+            db.commit()
+            db.refresh(db_record)
+        except Exception:
+            db.rollback()
+            logger.exception("Error interno al persistir carga CSV '%s' en la base de datos.", clean_filename)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Error interno al almacenar los registros en la base de datos. Consulte los registros de auditoría del servidor.",
+            )
+
+        total_db_rows = db.query(Prediction).count()
+        trainable_db_rows = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
 
     message = (
         f"Se enviaron {total_rows} filas para carga: "
