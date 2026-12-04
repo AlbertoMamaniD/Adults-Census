@@ -87,6 +87,12 @@ function setupLoginModal() {
     }
   });
 
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modal && !modal.classList.contains('hidden')) {
+      window.closeLoginModal();
+    }
+  });
+
   loginForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const username = document.getElementById('login-username')?.value?.trim();
@@ -94,7 +100,13 @@ function setupLoginModal() {
     const submitBtn = document.getElementById('login-submit-btn');
     const errorMsg = document.getElementById('login-error-msg');
 
-    if (!username || !password) return;
+    if (!username || !password) {
+      if (errorMsg) {
+        errorMsg.textContent = 'Por favor ingrese su usuario y contraseña.';
+        errorMsg.classList.remove('hidden');
+      }
+      return;
+    }
 
     if (submitBtn) {
       submitBtn.disabled = true;
