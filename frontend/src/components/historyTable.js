@@ -1,7 +1,8 @@
 /**
- * HISTORYTABLE.JS — Módulo 3: Historial Unificado en BD y Validación Humana (IA vs REAL)
- * - Muestra las 2 columnas de resultado: Resultado IA (predicted_class) y Resultado REAL (actual_class).
- * - Permite ingresar o corregir el resultado REAL a mano para habilitar registros al reentrenamiento.
+ * HISTORYTABLE.JS — Módulo 3: Panel de Auditoría y Validación Manual (IA vs REAL)
+ * - Tabla limpia con 1 botón "Ver detalle / Validar" por fila.
+ * - Modal ejecutiva que muestra los 12 atributos completos del solicitante, el dictamen IA
+ *   y el formulario manual para ingresar el monto real ($ USD) o clase real (>50K / <=50K).
  */
 
 import { apiService } from '../services/apiService.js';
@@ -37,6 +38,12 @@ export function clearHistoryView(container) {
   if (container.dataset) {
     container.dataset.offset = '0';
   }
+  closeDetailModal(container);
+}
+
+function closeDetailModal(container) {
+  const modal = container?.querySelector('#prediction-detail-modal');
+  if (modal) modal.classList.add('hidden');
 }
 
 export function renderHistoryTable(containerId) {
@@ -49,6 +56,7 @@ export function renderHistoryTable(containerId) {
   container.dataset.offset = '0';
   container.dataset.filterSource = 'prediction';
   container.dataset.filterValidation = 'all';
+  container.__itemsById = new Map();
 
   if (typeof window !== 'undefined' && !container.__hasLogoutListener) {
     window.addEventListener('auth:logout', () => {
@@ -69,7 +77,7 @@ export function renderHistoryTable(containerId) {
       <div class="bank-callout-text">
         <h4>Libro de Auditoría y Validación Humana (Resultado IA vs Resultado REAL)</h4>
         <p>
-          Cada registro en <code>predictions</code> conserva dos columnas de resultado: el <strong>Resultado IA</strong> (generado automáticamente en <code>/predict</code>, vacío en cargas CSV) y el <strong>Resultado REAL</strong> (cargado por CSV o confirmado a mano por un analista). Al reentrenar, el sistema utiliza <strong>exclusivamente filas con Resultado REAL confirmado</strong>.
+          Cada registro en <code>predictions</code> conserva el <strong>Resultado IA</strong> y el <strong>Resultado REAL</strong>. Abra cualquier expediente con <strong>Ver detalle</strong> para inspeccionar los 12 datos completos del solicitante e ingresar el monto real ($ USD) o categoría real que se usará en el próximo reentrenamiento.
         </p>
       </div>
     </div>
@@ -79,9 +87,9 @@ export function renderHistoryTable(containerId) {
         <div>
           <h2 class="card-title">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 14 14"></polyline></svg>
-            Panel de Validación Manual y Auditoría (IA vs REAL)
+            Panel de Validación Manual y Auditoría
           </h2>
-          <p class="card-subtitle" style="margin: 0;">El encargado revisa aquí cada predicción de la IA e ingresa el resultado REAL manualmente para habilitarla al reentrenamiento.</p>
+          <p class="card-subtitle" style="margin: 0;">Inspeccione el expediente completo de cada solicitud y registre su resultado REAL confirmado.</p>
         </div>
         <div class="history-filters">
           <select id="history-filter-source" class="history-filter-select" aria-label="Filtrar por origen">
@@ -122,18 +130,18 @@ export function renderHistoryTable(containerId) {
         </button>
       </div>
 
-      <!-- Tabla de Datos Bancaria (2 columnas de resultado: IA y REAL) -->
+      <!-- Tabla Limpia y Compacta -->
       <div id="history-table-wrapper" class="table-responsive">
         <table class="data-table compact">
           <thead>
             <tr>
               <th style="width: 4.5rem;">ID</th>
-              <th>Fecha (UTC)</th>
+              <th>Fecha</th>
               <th>Origen</th>
-              <th>Perfil Evaluado (Edad / Cargo / Estudios)</th>
-              <th>Prob. IA</th>
+              <th>Solicitante</th>
               <th>Resultado IA</th>
-              <th>Resultado REAL (Humano / CSV)</th>
+              <th>Resultado REAL</th>
+              <th style="text-align: right;">Expediente</th>
             </tr>
           </thead>
           <tbody id="history-tbody">
@@ -155,9 +163,78 @@ export function renderHistoryTable(containerId) {
         </div>
       </div>
     </div>
+
+    <!-- Modal de Expediente Completo y Validación Humana -->
+    <div id="prediction-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="detail-modal-title">
+      <div class="modal-dialog modal-dialog-wide">
+        <div class="modal-header">
+          <div>
+            <h3 id="detail-modal-title" class="card-title" style="margin: 0;">Expediente de Solicitud #--</h3>
+            <span id="detail-modal-meta" class="detail-modal-meta">--</span>
+          </div>
+          <button type="button" class="btn-close" id="btn-close-detail-modal" aria-label="Cerrar expediente">&times;</button>
+        </div>
+
+        <div class="modal-body">
+          <!-- Resumen Comparativo: IA vs REAL -->
+          <div class="detail-comparison-grid">
+            <div class="detail-result-box">
+              <span class="detail-box-label">Dictamen Generado por IA</span>
+              <div id="detail-ai-result" class="detail-box-value">--</div>
+              <span id="detail-ai-sub" class="detail-box-sub">--</span>
+            </div>
+            <div class="detail-result-box" id="detail-real-box">
+              <span class="detail-box-label">Resultado REAL Confirmado (Humano / CSV)</span>
+              <div id="detail-real-result" class="detail-box-value">--</div>
+              <span id="detail-real-sub" class="detail-box-sub">--</span>
+            </div>
+          </div>
+
+          <!-- Ficha Completa de los 12 Atributos -->
+          <div class="detail-section-title">Datos Completos del Solicitante (12 Variables Evaluadas)</div>
+          <div id="detail-features-grid" class="detail-features-grid"></div>
+
+          <!-- Panel de Calificación Manual del Encargado -->
+          <div class="detail-validation-panel">
+            <div class="detail-section-title" style="margin-top: 0;">Calificación Manual del Encargado (Valor Real)</div>
+            <p class="detail-validation-desc">
+              Ingrese el <strong>ingreso anual real en dólares ($ USD)</strong> verificado del solicitante (si supera <strong>$50,000 USD</strong> se clasifica automáticamente como <strong>&gt;50K</strong>; de lo contrario <strong>&lt;=50K</strong>), o seleccione directamente la categoría real.
+            </p>
+
+            <div class="detail-usd-form">
+              <div class="detail-usd-input-wrap">
+                <span class="detail-usd-prefix">$</span>
+                <input type="number" id="modal-actual-usd-input" class="form-control detail-usd-input" min="0" step="any" placeholder="Ej. 68500 o 32000" aria-label="Ingreso anual real en dólares" />
+                <span class="detail-usd-suffix">USD / año</span>
+              </div>
+              <button type="button" id="btn-modal-save-usd" class="btn btn-primary btn-sm">
+                Guardar Monto Real
+              </button>
+            </div>
+            <div id="modal-usd-preview" class="detail-usd-preview"></div>
+
+            <div class="detail-or-divider"><span>o seleccionar categoría real directamente</span></div>
+
+            <div class="detail-quick-class-btns">
+              <button type="button" id="btn-modal-set-pos" class="btn btn-secondary btn-sm detail-class-btn pos">
+                Calificar como &gt;50K (Solvente)
+              </button>
+              <button type="button" id="btn-modal-set-neg" class="btn btn-secondary btn-sm detail-class-btn neg">
+                Calificar como &lt;=50K (No Califica)
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-footer-close-detail">Cerrar</button>
+        </div>
+      </div>
+    </div>
   `;
 
   const pageLimit = 15;
+  let currentModalItemId = null;
 
   const btnRefresh = container.querySelector('#btn-refresh-history');
   const btnPrev = container.querySelector('#btn-prev-page');
@@ -167,6 +244,178 @@ export function renderHistoryTable(containerId) {
   const filterValidation = container.querySelector('#history-filter-validation');
   const quickTabs = container.querySelector('#validation-quick-tabs');
   const tbody = container.querySelector('#history-tbody');
+
+  // Referencias de la Modal
+  const detailModal = container.querySelector('#prediction-detail-modal');
+  const btnCloseModal = container.querySelector('#btn-close-detail-modal');
+  const btnFooterClose = container.querySelector('#btn-footer-close-detail');
+  const modalUsdInput = container.querySelector('#modal-actual-usd-input');
+  const modalUsdPreview = container.querySelector('#modal-usd-preview');
+  const btnModalSaveUsd = container.querySelector('#btn-modal-save-usd');
+  const btnModalSetPos = container.querySelector('#btn-modal-set-pos');
+  const btnModalSetNeg = container.querySelector('#btn-modal-set-neg');
+
+  function updateUsdPreview() {
+    if (!modalUsdInput || !modalUsdPreview) return;
+    const raw = modalUsdInput.value.trim();
+    if (!raw || isNaN(Number(raw)) || Number(raw) < 0) {
+      modalUsdPreview.textContent = '';
+      modalUsdPreview.className = 'detail-usd-preview';
+      return;
+    }
+    const val = Number(raw);
+    const derived = val > 50000 ? '>50K' : '<=50K';
+    modalUsdPreview.textContent = `Clasificación automática para $${val.toLocaleString()} USD/año → ${derived} (${val > 50000 ? 'Solvente' : 'No califica'})`;
+    modalUsdPreview.className = `detail-usd-preview ${val > 50000 ? 'pos' : 'neg'}`;
+  }
+
+  function populateDetailModal(row) {
+    if (!row || !detailModal) return;
+    currentModalItemId = row.id;
+
+    const titleEl = detailModal.querySelector('#detail-modal-title');
+    const metaEl = detailModal.querySelector('#detail-modal-meta');
+    const aiResEl = detailModal.querySelector('#detail-ai-result');
+    const aiSubEl = detailModal.querySelector('#detail-ai-sub');
+    const realResEl = detailModal.querySelector('#detail-real-result');
+    const realSubEl = detailModal.querySelector('#detail-real-sub');
+    const featuresGrid = detailModal.querySelector('#detail-features-grid');
+
+    const dateStr = row.created_at ? new Date(row.created_at).toLocaleString() : '--';
+    const isCsv = row.source === 'csv_upload';
+    if (titleEl) titleEl.textContent = `Expediente de Solicitud #${row.id}`;
+    if (metaEl) {
+      metaEl.textContent = isCsv
+        ? `Registrado: ${dateStr} • Origen: Carga masiva CSV`
+        : `Evaluado: ${dateStr} • Modelo: ${row.model_version || 'v_latest'} • Latencia: ${row.latency_ms !== null && row.latency_ms !== undefined ? `${Number(row.latency_ms).toFixed(1)} ms` : '--'}`;
+    }
+
+    const hasAi = row.predicted_class === '>50K' || row.predicted_class === '<=50K';
+    if (aiResEl) {
+      aiResEl.innerHTML = hasAi
+        ? `<span class="badge ${row.predicted_class === '>50K' ? 'badge-positive' : 'badge-negative'}">${row.predicted_class === '>50K' ? 'CALIFICA (>50K)' : 'NO CALIFICA (<=50K)'}</span>`
+        : '<span class="badge badge-neutral">Sin predicción IA (Carga CSV)</span>';
+    }
+    if (aiSubEl) {
+      aiSubEl.textContent = (row.probability !== null && row.probability !== undefined)
+        ? `Probabilidad estimada de solvencia: ${(Number(row.probability) * 100).toFixed(1)}%`
+        : 'Este registro ingresó directamente desde un lote CSV histórico.';
+    }
+
+    const actualVal = row.actual_class;
+    const actualUsd = row.actual_income_usd;
+    const usdStr = (actualUsd !== null && actualUsd !== undefined) ? ` — $${Number(actualUsd).toLocaleString()} USD/año` : '';
+    if (realResEl) {
+      if (actualVal === '>50K') {
+        realResEl.innerHTML = `<span class="badge badge-positive">REAL: &gt;50K${escapeHtml(usdStr)}</span>`;
+      } else if (actualVal === '<=50K') {
+        realResEl.innerHTML = `<span class="badge badge-negative">REAL: &lt;=50K${escapeHtml(usdStr)}</span>`;
+      } else {
+        realResEl.innerHTML = '<span class="badge badge-warning">Pendiente de Validación</span>';
+      }
+    }
+    if (realSubEl) {
+      if (!actualVal) {
+        realSubEl.textContent = 'Excluido del reentrenamiento hasta que un humano confirme el valor real.';
+      } else if (hasAi) {
+        realSubEl.innerHTML = row.predicted_class === actualVal
+          ? '<span class="match-tag match-ok">IA Acertó</span> Coincide con la predicción — incluido en reentrenamiento.'
+          : '<span class="match-tag match-fixed">Corregido por Humano</span> La IA aprenderá de esta corrección al reentrenar.';
+      } else {
+        realSubEl.textContent = 'Registro real de CSV habilitado para entrenamiento desde la BD.';
+      }
+    }
+
+    const inp = row.input_data || {};
+    const fieldSpecs = [
+      { label: 'Edad', value: inp.age !== undefined ? `${inp.age} años` : '--' },
+      { label: 'Género', value: inp.sex || '--' },
+      { label: 'Grupo Poblacional', value: inp.race || '--' },
+      { label: 'País de Origen', value: inp.native_country || '--' },
+      { label: 'Régimen Laboral', value: inp.workclass || '--' },
+      { label: 'Ocupación / Cargo', value: inp.occupation || '--' },
+      { label: 'Nivel de Instrucción', value: inp.education_num !== undefined ? `${inp.education_num} años` : '--' },
+      { label: 'Dedicación Semanal', value: inp.hours_per_week !== undefined ? `${inp.hours_per_week} hrs/sem` : '--' },
+      { label: 'Estado Civil', value: inp.marital_status || '--' },
+      { label: 'Rol en el Hogar', value: inp.relationship || '--' },
+      { label: 'Ganancias de Capital', value: inp.capital_gain !== undefined ? `$${Number(inp.capital_gain).toLocaleString()} USD` : '$0 USD' },
+      { label: 'Pérdidas de Capital', value: inp.capital_loss !== undefined ? `$${Number(inp.capital_loss).toLocaleString()} USD` : '$0 USD' },
+    ];
+
+    if (featuresGrid) {
+      featuresGrid.innerHTML = fieldSpecs
+        .map(
+          (f) => `
+          <div class="detail-feature-item">
+            <span class="detail-feature-label">${escapeHtml(f.label)}</span>
+            <strong class="detail-feature-value">${escapeHtml(f.value)}</strong>
+          </div>`
+        )
+        .join('');
+    }
+
+    if (modalUsdInput) {
+      modalUsdInput.value = (actualUsd !== null && actualUsd !== undefined) ? String(actualUsd) : '';
+      updateUsdPreview();
+    }
+    btnModalSetPos?.classList.toggle('selected', actualVal === '>50K');
+    btnModalSetNeg?.classList.toggle('selected', actualVal === '<=50K');
+
+    detailModal.classList.remove('hidden');
+  }
+
+  async function saveModalValidation(actualClass = null, actualUsd = null) {
+    if (!currentModalItemId) return;
+    const btns = [btnModalSaveUsd, btnModalSetPos, btnModalSetNeg].filter(Boolean);
+    btns.forEach((b) => { b.disabled = true; });
+    try {
+      const updated = await apiService.updateActualClass(currentModalItemId, actualClass, actualUsd);
+      container.__itemsById.set(String(updated.id), updated);
+      populateDetailModal(updated);
+
+      const usdMsg = (updated.actual_income_usd !== null && updated.actual_income_usd !== undefined)
+        ? ` ($${Number(updated.actual_income_usd).toLocaleString()} USD)`
+        : '';
+      window.showToast?.(
+        `Expediente #${updated.id} actualizado → REAL: ${updated.actual_class}${usdMsg}.`,
+        'success'
+      );
+
+      const curOff = parseInt(container.dataset.offset || '0', 10);
+      await loadHistory(container, pageLimit, curOff, true, true);
+      const retrainPane = document.getElementById('tab-retrain');
+      if (retrainPane) loadTrainingStats(retrainPane);
+    } catch (err) {
+      window.showToast?.(`Error al guardar calificación: ${err.message}`, 'error');
+    } finally {
+      btns.forEach((b) => { b.disabled = false; });
+    }
+  }
+
+  modalUsdInput?.addEventListener('input', updateUsdPreview);
+  btnModalSaveUsd?.addEventListener('click', () => {
+    const raw = modalUsdInput?.value?.trim();
+    if (!raw || isNaN(Number(raw)) || Number(raw) < 0) {
+      window.showToast?.('Ingrese un monto anual real válido en USD (ej. 65000 o 32000).', 'error');
+      modalUsdInput?.focus();
+      return;
+    }
+    saveModalValidation(null, Number(raw));
+  });
+  btnModalSetPos?.addEventListener('click', () => saveModalValidation('>50K', null));
+  btnModalSetNeg?.addEventListener('click', () => saveModalValidation('<=50K', null));
+
+  btnCloseModal?.addEventListener('click', () => closeDetailModal(container));
+  btnFooterClose?.addEventListener('click', () => closeDetailModal(container));
+  detailModal?.addEventListener('click', (e) => {
+    if (e.target === detailModal) closeDetailModal(container);
+  });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && !container.__hasEscListener) {
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeDetailModal(container);
+    });
+    container.__hasEscListener = true;
+  }
 
   function syncQuickTabs() {
     if (!quickTabs) return;
@@ -238,68 +487,14 @@ export function renderHistoryTable(containerId) {
     loadHistory(container, pageLimit, curOff, false, true);
   });
 
-  // Delegación de eventos para validación manual (por monto real en $ USD o por botón directo)
-  tbody.addEventListener('click', async (e) => {
-    const saveNumBtn = e.target.closest ? e.target.closest('button[data-action="save-actual-usd"]') : null;
-    if (saveNumBtn) {
-      const predId = saveNumBtn.getAttribute('data-pred-id');
-      const rowEl = saveNumBtn.closest('tr');
-      const inputEl = rowEl?.querySelector('input[data-role="actual-usd-input"]');
-      const rawVal = inputEl?.value?.trim();
-      if (!predId || rawVal === undefined || rawVal === '') {
-        window.showToast?.('Ingrese el monto anual real en USD (ej. 65000 o 32000).', 'error');
-        inputEl?.focus();
-        return;
-      }
-      const numVal = Number(rawVal);
-      if (isNaN(numVal) || numVal < 0) {
-        window.showToast?.('El monto real debe ser un número mayor o igual a 0.', 'error');
-        inputEl?.focus();
-        return;
-      }
-
-      saveNumBtn.disabled = true;
-      try {
-        const updated = await apiService.updateActualClass(predId, null, numVal);
-        window.showToast?.(
-          `Registro #${predId}: Ingreso real $${numVal.toLocaleString()} USD guardado → Clase REAL: ${updated.actual_class}.`,
-          'success'
-        );
-        const curOff = parseInt(container.dataset.offset || '0', 10);
-        await loadHistory(container, pageLimit, curOff, true, true);
-        const retrainPane = document.getElementById('tab-retrain');
-        if (retrainPane) loadTrainingStats(retrainPane);
-      } catch (err) {
-        window.showToast?.(`Error al guardar monto real: ${err.message}`, 'error');
-        saveNumBtn.disabled = false;
-      }
-      return;
-    }
-
-    const btn = e.target.closest ? e.target.closest('button[data-action="set-actual"]') : null;
-    if (!btn) return;
-
-    const predId = btn.getAttribute('data-pred-id');
-    const actualVal = btn.getAttribute('data-actual-val');
-    if (!predId || !actualVal) return;
-
-    const rowEl = btn.closest('tr');
-    const siblingBtns = rowEl ? rowEl.querySelectorAll('button[data-action="set-actual"]') : [btn];
-    siblingBtns.forEach((b) => { b.disabled = true; });
-
-    try {
-      await apiService.updateActualClass(predId, actualVal, null);
-      window.showToast?.(
-        `Registro #${predId}: Resultado REAL "${actualVal}" guardado. Habilitado para reentrenamiento.`,
-        'success'
-      );
-      const curOff = parseInt(container.dataset.offset || '0', 10);
-      await loadHistory(container, pageLimit, curOff, true, true);
-      const retrainPane = document.getElementById('tab-retrain');
-      if (retrainPane) loadTrainingStats(retrainPane);
-    } catch (err) {
-      window.showToast?.(`Error al registrar resultado real: ${err.message}`, 'error');
-      siblingBtns.forEach((b) => { b.disabled = false; });
+  // Abrir modal de detalle al hacer clic en "Ver detalle / Validar"
+  tbody.addEventListener('click', (e) => {
+    const detailBtn = e.target.closest ? e.target.closest('button[data-action="open-detail"]') : null;
+    if (!detailBtn) return;
+    const predId = detailBtn.getAttribute('data-pred-id');
+    const row = container.__itemsById?.get(String(predId));
+    if (row) {
+      populateDetailModal(row);
     }
   });
 
@@ -317,7 +512,7 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
 
   const storedOffset = parseInt(container?.dataset?.offset || '0', 10);
   const effectiveOffset = (offset !== null && offset !== undefined) ? offset : storedOffset;
-  const sourceFilter = container?.dataset?.filterSource || 'all';
+  const sourceFilter = container?.dataset?.filterSource || 'prediction';
   const validationFilter = container?.dataset?.filterValidation || 'all';
 
   if (container?.dataset) {
@@ -363,6 +558,9 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
     const items = Array.isArray(resp) ? resp : (resp.items || []);
     const count = items.length;
 
+    if (!container.__itemsById) container.__itemsById = new Map();
+    items.forEach((item) => container.__itemsById.set(String(item.id), item));
+
     if (items.length === 0) {
       tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2.5rem; color: var(--color-primary-600); font-size: var(--font-size-body);">No se encontraron registros para el filtro seleccionado.</td></tr>`;
       countLabel.textContent = effectiveOffset === 0 ? 'Sin registros en este filtro' : `Página vacía (desplazamiento: ${effectiveOffset})`;
@@ -380,77 +578,64 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
       tbody.innerHTML = items.map((row) => {
         const isCsv = row.source === 'csv_upload';
         const originBadge = isCsv
-          ? '<span class="badge badge-neutral">Carga CSV</span>'
-          : `<span class="badge badge-bank">IA (${escapeHtml(row.model_version || 'v_latest')})</span>`;
+          ? '<span class="badge badge-neutral">CSV</span>'
+          : '<span class="badge badge-bank">IA</span>';
 
         const hasAiPred = row.predicted_class === '>50K' || row.predicted_class === '<=50K';
         const isAiSolvent = row.predicted_class === '>50K';
+        const probText = (row.probability !== null && row.probability !== undefined)
+          ? ` (${(Number(row.probability) * 100).toFixed(1)}%)`
+          : '';
         const aiCellHtml = hasAiPred
-          ? `<span class="badge ${isAiSolvent ? 'badge-positive' : 'badge-negative'}">${isAiSolvent ? 'CALIFICA (>50K)' : 'NO CALIFICA (<=50K)'}</span>`
-          : '<span class="badge badge-neutral" title="Ingresado desde CSV sin inferencia IA">— (Carga CSV)</span>';
-
-        const probCellHtml = (row.probability !== null && row.probability !== undefined)
-          ? `<div style="font-weight: 700; color: ${isAiSolvent ? 'var(--color-positive)' : 'var(--color-negative)'}; font-size: 0.9375rem;">${escapeHtml((row.probability * 100).toFixed(1))}%</div>`
-          : '<span style="color: var(--color-primary-400); font-size: 0.8125rem;">N/A</span>';
+          ? `<span class="badge ${isAiSolvent ? 'badge-positive' : 'badge-negative'}">${escapeHtml(row.predicted_class)}${escapeHtml(probText)}</span>`
+          : '<span class="badge badge-neutral">— CSV</span>';
 
         const actualVal = row.actual_class;
         const actualUsd = row.actual_income_usd;
         const usdTag = (actualUsd !== null && actualUsd !== undefined)
-          ? ` ($${Number(actualUsd).toLocaleString()} USD)`
+          ? ` · $${Number(actualUsd).toLocaleString()}`
           : '';
 
-        let actualBadgeHtml = '<span class="badge badge-warning">Pendiente (Excluido)</span>';
+        let actualBadgeHtml = '<span class="badge badge-warning">Pendiente</span>';
         if (actualVal === '>50K') {
-          actualBadgeHtml = `<span class="badge badge-positive">REAL: &gt;50K${escapeHtml(usdTag)}</span>`;
+          actualBadgeHtml = `<span class="badge badge-positive">&gt;50K${escapeHtml(usdTag)}</span>`;
         } else if (actualVal === '<=50K') {
-          actualBadgeHtml = `<span class="badge badge-negative">REAL: &lt;=50K${escapeHtml(usdTag)}</span>`;
+          actualBadgeHtml = `<span class="badge badge-negative">&lt;=50K${escapeHtml(usdTag)}</span>`;
         }
 
-        // Indicador claro de coincidencia IA vs REAL cuando existen ambos
         let matchBadgeHtml = '';
         if (hasAiPred && actualVal) {
-          if (row.predicted_class === actualVal) {
-            matchBadgeHtml = '<span class="match-tag match-ok">IA Acertó</span>';
-          } else {
-            matchBadgeHtml = '<span class="match-tag match-fixed">Corregido por Humano</span>';
-          }
+          matchBadgeHtml = row.predicted_class === actualVal
+            ? '<span class="match-tag match-ok">Acertó</span>'
+            : '<span class="match-tag match-fixed">Corregido</span>';
         }
 
         const dateStr = new Date(row.created_at).toLocaleString();
         const inp = row.input_data || {};
+        const btnLabel = actualVal ? 'Ver detalle' : 'Revisar y Validar';
+        const btnCls = actualVal ? 'btn-secondary' : 'btn-primary';
 
         return `
           <tr data-id="${escapeHtml(row.id)}" data-actual="${escapeHtml(actualVal || '')}" data-usd="${escapeHtml(actualUsd ?? '')}">
             <td><strong style="color: var(--color-accent-600); font-weight: 700;">#${escapeHtml(row.id)}</strong></td>
-            <td style="white-space: nowrap; font-size: 0.8125rem;">${escapeHtml(dateStr)}</td>
+            <td style="white-space: nowrap; font-size: 0.8125rem; color: var(--color-primary-700);">${escapeHtml(dateStr)}</td>
             <td>${originBadge}</td>
-            <td style="font-size: 0.85rem;">
-              <strong style="color: var(--color-primary-900);">${escapeHtml(inp.age ?? '--')} años</strong> | ${escapeHtml(inp.occupation || 'N/A')}<br/>
-              <span style="color: var(--color-primary-600); font-size: 0.78rem;">${escapeHtml(inp.workclass || 'N/A')} • ${escapeHtml(inp.education_num ?? '--')} años estudio • ${escapeHtml(inp.hours_per_week ?? '--')}h/sem</span>
+            <td style="font-size: 0.84rem;">
+              <strong style="color: var(--color-primary-900);">${escapeHtml(inp.age ?? '--')} años</strong> · ${escapeHtml(inp.occupation || 'N/A')}<br/>
+              <span style="color: var(--color-primary-500); font-size: 0.77rem;">${escapeHtml(inp.workclass || 'N/A')} · ${escapeHtml(inp.education_num ?? '--')} años estudio · ${escapeHtml(inp.hours_per_week ?? '--')}h/sem</span>
             </td>
-            <td>${probCellHtml}</td>
             <td>${aiCellHtml}</td>
             <td>
-              <div class="actual-class-cell">
-                <div style="display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center;">
-                  ${actualBadgeHtml}
-                  ${matchBadgeHtml}
-                </div>
-                <div class="actual-usd-row">
-                  <input type="number" class="actual-usd-input" data-role="actual-usd-input" min="0" step="any" placeholder="Ingreso real $ USD" value="${escapeHtml(actualUsd ?? '')}" aria-label="Ingreso anual real en dólares" />
-                  <button type="button" class="btn-validate save-usd" data-action="save-actual-usd" data-pred-id="${escapeHtml(row.id)}" title="Guardar monto real en USD (>50000 clasifica como >50K)">
-                    Guardar $
-                  </button>
-                </div>
-                <div class="actual-class-actions">
-                  <button type="button" class="btn-validate pos ${actualVal === '>50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val=">50K" title="Marcar directamente como >50K">
-                    &gt;50K
-                  </button>
-                  <button type="button" class="btn-validate neg ${actualVal === '<=50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val="<=50K" title="Marcar directamente como <=50K">
-                    &lt;=50K
-                  </button>
-                </div>
+              <div style="display: inline-flex; flex-wrap: wrap; gap: 0.35rem; align-items: center;">
+                ${actualBadgeHtml}
+                ${matchBadgeHtml}
               </div>
+            </td>
+            <td style="text-align: right; white-space: nowrap;">
+              <button type="button" class="btn ${btnCls} btn-sm" data-action="open-detail" data-pred-id="${escapeHtml(row.id)}">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                ${btnLabel}
+              </button>
             </td>
           </tr>
         `;

@@ -759,3 +759,201 @@
   background-color: #fef3c7;
   color: #92400e;
 }
+
+/* Modal de Expediente Completo y Validación Humana */
+.modal-dialog-wide {
+  max-width: 720px;
+  width: 94%;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-dialog-wide .modal-body {
+  overflow-y: auto;
+  padding: 1.25rem 1.5rem;
+}
+
+.detail-modal-meta {
+  display: block;
+  font-size: 0.78rem;
+  color: var(--color-primary-500);
+  margin-top: 0.2rem;
+}
+
+.detail-comparison-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.875rem;
+  margin-bottom: 1.25rem;
+}
+
+.detail-result-box {
+  background-color: var(--color-primary-50);
+  border: 1px solid var(--color-primary-200);
+  border-radius: var(--radius-md);
+  padding: 0.9rem 1rem;
+}
+
+.detail-box-label {
+  display: block;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-primary-500);
+  margin-bottom: 0.45rem;
+}
+
+.detail-box-value {
+  margin-bottom: 0.4rem;
+}
+
+.detail-box-sub {
+  display: block;
+  font-size: 0.78rem;
+  color: var(--color-primary-600);
+  line-height: 1.4;
+}
+
+.detail-section-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-primary-700);
+  margin: 1rem 0 0.65rem;
+}
+
+.detail-features-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 1.25rem;
+}
+
+.detail-feature-item {
+  background-color: #ffffff;
+  border: 1px solid var(--color-primary-200);
+  border-radius: var(--radius-sm);
+  padding: 0.55rem 0.75rem;
+}
+
+.detail-feature-label {
+  display: block;
+  font-size: 0.7rem;
+  color: var(--color-primary-500);
+  margin-bottom: 0.15rem;
+}
+
+.detail-feature-value {
+  display: block;
+  font-size: 0.85rem;
+  color: var(--color-primary-900);
+  font-weight: 600;
+}
+
+.detail-validation-panel {
+  background: linear-gradient(180deg, #f8fafc 0%, #eff6ff 100%);
+  border: 1.5px solid #bfdbfe;
+  border-radius: var(--radius-md);
+  padding: 1rem 1.15rem;
+}
+
+.detail-validation-desc {
+  font-size: 0.82rem;
+  color: var(--color-primary-700);
+  margin: 0 0 0.85rem;
+  line-height: 1.45;
+}
+
+.detail-usd-form {
+  display: flex;
+  gap: 0.6rem;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.detail-usd-input-wrap {
+  flex: 1 1 220px;
+  display: flex;
+  align-items: center;
+  background-color: #ffffff;
+  border: 1.5px solid var(--color-primary-200);
+  border-radius: var(--radius-md);
+  padding: 0 0.75rem;
+}
+
+.detail-usd-input-wrap:focus-within {
+  border-color: var(--color-accent-600);
+  box-shadow: 0 0 0 3px var(--color-accent-light);
+}
+
+.detail-usd-prefix,
+.detail-usd-suffix {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--color-primary-500);
+  white-space: nowrap;
+}
+
+.detail-usd-input {
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0.5rem 0.5rem !important;
+  font-size: 0.95rem !important;
+  font-weight: 600;
+}
+
+.detail-usd-preview {
+  font-size: 0.78rem;
+  font-weight: 600;
+  margin-top: 0.45rem;
+  min-height: 1.1rem;
+}
+
+.detail-usd-preview.pos {
+  color: var(--color-positive);
+}
+
+.detail-usd-preview.neg {
+  color: var(--color-negative);
+}
+
+.detail-or-divider {
+  display: flex;
+  align-items: center;
+  text-align: center;
+  margin: 0.75rem 0;
+  font-size: 0.74rem;
+  color: var(--color-primary-500);
+}
+
+.detail-or-divider::before,
+.detail-or-divider::after {
+  content: '';
+  flex: 1;
+  border-bottom: 1px solid #cbd5e1;
+}
+
+.detail-or-divider span {
+  padding: 0 0.65rem;
+}
+
+.detail-quick-class-btns {
+  display: flex;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.detail-class-btn.pos.selected {
+  background-color: var(--color-positive-bg);
+  border-color: var(--color-positive-border);
+  color: var(--color-positive);
+}
+
+.detail-class-btn.neg.selected {
+  background-color: var(--color-negative-bg);
+  border-color: var(--color-negative-border);
+  color: var(--color-negative);
+}

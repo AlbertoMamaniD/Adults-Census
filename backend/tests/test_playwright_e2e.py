@@ -229,9 +229,19 @@ def run_playwright_e2e():
                 "() => document.querySelectorAll('#history-tbody tr[data-id]').length >= 3",
                 timeout=10000,
             )
-            # La fila índice 1 (segunda más reciente) es la de Riesgo -> validarla a mano como <=50K
-            second_row_neg_btn = page.locator("#history-tbody tr[data-id]").nth(1).locator("button.btn-validate.neg")
-            second_row_neg_btn.click()
+            # La fila índice 1 (segunda más reciente) es la de Riesgo -> abrir modal de detalle, verificar 12 datos y guardar monto real ($24,000 -> <=50K)
+            second_row_detail_btn = page.locator("#history-tbody tr[data-id]").nth(1).locator("button[data-action='open-detail']")
+            second_row_detail_btn.click()
+            page.wait_for_selector("#prediction-detail-modal:not(.hidden)", timeout=5000)
+            assert page.locator("#detail-features-grid .detail-feature-item").count() == 12
+            page.fill("#modal-actual-usd-input", "24000")
+            page.click("#btn-modal-save-usd")
+            page.wait_for_function(
+                "() => (document.querySelector('#detail-real-result')?.textContent || '').includes('24')",
+                timeout=8000,
+            )
+            page.click("#btn-close-detail-modal")
+            page.wait_for_selector("#prediction-detail-modal", state="hidden", timeout=5000)
             page.wait_for_function(
                 "() => document.querySelectorAll('#history-tbody tr[data-actual=\"<=50K\"]').length >= 1",
                 timeout=8000,
