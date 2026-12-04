@@ -7,7 +7,7 @@ import { renderNavbar, updateAuthBtnState } from './components/navbar.js';
 import { renderPredictor } from './components/predictor.js';
 import { renderMetricsDashboard, loadMetricsData } from './components/metricsDashboard.js';
 import { renderHistoryTable, loadHistory } from './components/historyTable.js';
-import { renderRetrainCenter } from './components/retrainCenter.js';
+import { renderRetrainCenter, loadTrainingStats } from './components/retrainCenter.js';
 import { stateService } from './services/stateService.js';
 import { apiService } from './services/apiService.js';
 
@@ -170,6 +170,11 @@ function setupTabRouting() {
       const metricsContainer = document.getElementById('tab-metrics');
       if (metricsContainer) {
         loadMetricsData(metricsContainer);
+      }
+    } else if (state.activeTab === 'retrain') {
+      const retrainContainer = document.getElementById('tab-retrain');
+      if (retrainContainer) {
+        loadTrainingStats(retrainContainer);
       }
     }
   });

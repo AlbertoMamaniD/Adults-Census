@@ -484,91 +484,189 @@ class TestRobustBackendAPI(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("carece de las siguientes columnas requeridas", response.json()["detail"])
 
-    def test_17b_upload_dataset_reject_single_class(self):
-        """Rechazo con 400 si el CSV contiene solo una clase (Finding 7)."""
+    def test_17b_upload_dataset_row_by_row_dedup_and_invalids(self):
+        """Valida carga fila por fila: rechaza inválidas y duplicadas sin abortar el lote y reporta conteos exactos."""
         csv_header = "age,workclass,education_num,marital_status,occupation,relationship,race,sex,capital_gain,capital_loss,hours_per_week,native_country,income\n"
-        row_single = "30,Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n"
-        csv_content = (csv_header + row_single * 12).encode("utf-8")
+        valid_rows = [
+            f"{25 + i},Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n"
+            for i in range(6)
+        ] + [
+            f"{42 + i},Self-emp-inc,14,Married-civ-spouse,Exec-managerial,Husband,White,Male,{3000 + i * 100},0,50,United-States,>50K\n"
+            for i in range(6)
+        ]
+        # 2 duplicadas dentro del mismo archivo + 3 inválidas (etiqueta espuria, edad fuera de rango, vacío)
+        dup_rows = [valid_rows[0], valid_rows[6]]
+        invalid_rows = [
+            "35,Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,INVALID_LABEL\n",
+            "150,Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n",
+            "30,,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n",
+        ]
+        csv_content = (csv_header + "".join(valid_rows + dup_rows + invalid_rows)).encode("utf-8")
         file_obj = io.BytesIO(csv_content)
 
         response = self.client.post(
             "/api/v1/train/upload",
-            files={"file": ("single_class.csv", file_obj, "text/csv")},
-            headers=self.auth_headers,
-        )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("debe contener ambas clases", response.json()["detail"])
-
-    def test_17c_upload_dataset_reject_spurious_labels(self):
-        """Rechazo con 400 si el CSV contiene etiquetas espurias o no autorizadas (Qodo Finding 5)."""
-        csv_header = "age,workclass,education_num,marital_status,occupation,relationship,race,sex,capital_gain,capital_loss,hours_per_week,native_country,income\n"
-        row_low = "30,Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n"
-        row_high = "45,Private,13,Married-civ-spouse,Exec-managerial,Husband,White,Male,5000,0,50,United-States,>50K\n"
-        row_invalid = "35,Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,INVALID_LABEL\n"
-        csv_content = (csv_header + row_low * 5 + row_high * 5 + row_invalid * 2).encode("utf-8")
-        file_obj = io.BytesIO(csv_content)
-
-        response = self.client.post(
-            "/api/v1/train/upload",
-            files={"file": ("spurious_labels.csv", file_obj, "text/csv")},
-            headers=self.auth_headers,
-        )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("etiquetas no permitidas", response.json()["detail"])
-
-    def test_18_upload_dataset_success(self):
-        """Carga y validación exitosa de un mini-dataset válido con ambas clases (Finding 7)."""
-        csv_header = "age,workclass,education_num,marital_status,occupation,relationship,race,sex,capital_gain,capital_loss,hours_per_week,native_country,income\n"
-        row_low = "30,Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n"
-        row_high = "45,Private,13,Married-civ-spouse,Exec-managerial,Husband,White,Male,5000,0,50,United-States,>50K\n"
-        csv_content = (csv_header + row_low * 6 + row_high * 6).encode("utf-8")
-        valid_file = io.BytesIO(csv_content)
-
-        response = self.client.post(
-            "/api/v1/train/upload",
-            files={"file": ("mini_adult_test.csv", valid_file, "text/csv")},
+            files={"file": ("mixed_batch.csv", file_obj, "text/csv")},
             headers=self.auth_headers,
         )
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["status"], "success")
+        self.assertEqual(data["total_rows"], 17)
+        self.assertEqual(data["inserted_rows"], 12)
         self.assertEqual(data["rows_ingested"], 12)
-        self.assertIn("dataset_id", data)
+        self.assertEqual(data["duplicate_rows"], 2)
+        self.assertEqual(data["invalid_rows"], 3)
+        self.assertGreaterEqual(len(data["sample_errors"]), 3)
+        self.assertIn("Se enviaron 17 filas para carga", data["message"])
 
-    def test_18b_upload_dataset_dotted_headers_success(self):
-        """Carga exitosa soportando cabeceras con puntos de Kaggle (Finding 2)."""
+        # Re-subir el mismo archivo debe detectar las 12 válidas como duplicadas contra la BD
+        response_second = self.client.post(
+            "/api/v1/train/upload",
+            files={"file": ("mixed_batch_retry.csv", io.BytesIO(csv_content), "text/csv")},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(response_second.status_code, 200)
+        data2 = response_second.json()
+        self.assertEqual(data2["inserted_rows"], 0)
+        self.assertEqual(data2["duplicate_rows"], 14)
+        self.assertEqual(data2["invalid_rows"], 3)
+
+    def test_17c_upload_dataset_200_rows_teacher_scenario(self):
+        """Escenario exacto de evaluación: 200 filas = 120 válidas nuevas + 30 duplicadas + 50 inválidas."""
+        csv_header = "age,workclass,education_num,marital_status,occupation,relationship,race,sex,capital_gain,capital_loss,hours_per_week,native_country,income\n"
+        new_valid = [
+            f"{20 + (i % 60)},Private,{8 + (i % 8)},Never-married,Sales,Not-in-family,White,Male,{100 + i},0,{30 + (i % 30)},United-States,{'<=50K' if i < 60 else '>50K'}\n"
+            for i in range(120)
+        ]
+        dups = new_valid[:30]
+        invalids = [
+            f"{200 + i},Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n"
+            for i in range(50)
+        ]
+        csv_content = (csv_header + "".join(new_valid + dups + invalids)).encode("utf-8")
+
+        resp = self.client.post(
+            "/api/v1/train/upload",
+            files={"file": ("evaluacion_200.csv", io.BytesIO(csv_content), "text/csv")},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["total_rows"], 200)
+        self.assertEqual(data["inserted_rows"], 120)
+        self.assertEqual(data["duplicate_rows"], 30)
+        self.assertEqual(data["invalid_rows"], 50)
+        self.assertEqual(
+            data["message"],
+            "Se enviaron 200 filas para carga: Se cargaron exitosamente 120 filas, 30 filas no fueron cargadas por duplicidad, 50 filas eran inválidas.",
+        )
+
+    def test_18_upload_dataset_dotted_headers_and_uppercase_extension(self):
+        """Carga exitosa soportando cabeceras con puntos de Kaggle y extensión .CSV en mayúsculas."""
         csv_header = "age,workclass,education.num,marital.status,occupation,relationship,race,sex,capital.gain,capital.loss,hours.per.week,native.country,income\n"
-        row_low = "28,Private,9,Never-married,Handlers-cleaners,Not-in-family,Black,Male,0,0,40,United-States,<=50K\n"
-        row_high = "50,Self-emp-inc,14,Married-civ-spouse,Prof-specialty,Husband,White,Male,10000,0,45,United-States,>50K\n"
-        csv_content = (csv_header + row_low * 6 + row_high * 6).encode("utf-8")
-        valid_file = io.BytesIO(csv_content)
+        rows = [
+            f"{28 + i},Private,9,Never-married,Handlers-cleaners,Not-in-family,Black,Male,{50 + i},0,40,United-States,<=50K\n"
+            for i in range(6)
+        ] + [
+            f"{50 + i},Self-emp-inc,14,Married-civ-spouse,Prof-specialty,Husband,White,Male,{10000 + i * 10},0,45,United-States,>50K\n"
+            for i in range(6)
+        ]
+        csv_content = (csv_header + "".join(rows)).encode("utf-8")
 
         response = self.client.post(
             "/api/v1/train/upload",
-            files={"file": ("kaggle_dotted_adult.csv", valid_file, "text/csv")},
-            headers=self.auth_headers,
-        )
-        self.assertEqual(response.status_code, 200)
-
-    def test_18c_upload_dataset_uppercase_extension_success(self):
-        """Carga exitosa soportando archivos con extensión en mayúsculas .CSV (Qodo Finding 8)."""
-        csv_header = "age,workclass,education_num,marital_status,occupation,relationship,race,sex,capital_gain,capital_loss,hours_per_week,native_country,income\n"
-        row_low = "30,Private,10,Never-married,Sales,Not-in-family,White,Male,0,0,40,United-States,<=50K\n"
-        row_high = "45,Private,13,Married-civ-spouse,Exec-managerial,Husband,White,Male,5000,0,50,United-States,>50K\n"
-        csv_content = (csv_header + row_low * 6 + row_high * 6).encode("utf-8")
-        valid_file = io.BytesIO(csv_content)
-
-        response = self.client.post(
-            "/api/v1/train/upload",
-            files={"file": ("BATCH_CREDIT_DATA.CSV", valid_file, "text/csv")},
+            files={"file": ("BATCH_KAGGLE_DOTTED.CSV", io.BytesIO(csv_content), "text/csv")},
             headers=self.auth_headers,
         )
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["status"], "success")
-        data = response.json()
-        self.assertEqual(data["status"], "success")
-        self.assertEqual(data["rows_ingested"], 12)
+        self.assertEqual(data["inserted_rows"], 12)
+        self.assertEqual(data["duplicate_rows"], 0)
+        self.assertEqual(data["invalid_rows"], 0)
+
+    def test_18b_human_validation_and_training_stats(self):
+        """Verifica que /predict guarde actual_class=NULL, que PATCH /history/{id}/actual lo actualice y que /train/stats excluya no validadas."""
+        payload = {
+            "age": 48,
+            "workclass": "Private",
+            "education_num": 15,
+            "marital_status": "Married-civ-spouse",
+            "occupation": "Exec-managerial",
+            "relationship": "Husband",
+            "race": "White",
+            "sex": "Male",
+            "capital_gain": 12345.0,
+            "capital_loss": 0.0,
+            "hours_per_week": 50,
+            "native_country": "United-States",
+        }
+        pred_resp = self.client.post("/api/v1/predict", json=payload)
+        self.assertEqual(pred_resp.status_code, 200)
+        pred_id = pred_resp.json()["prediction_id"]
+        self.assertIsNotNone(pred_id)
+
+        # Verificar estadísticas antes de validar
+        stats_before = self.client.get("/api/v1/train/stats", headers=self.auth_headers).json()
+        self.assertGreaterEqual(stats_before["pending_validation_predictions"], 1)
+
+        # Validar manualmente el resultado REAL
+        patch_resp = self.client.patch(
+            f"/api/v1/history/{pred_id}/actual",
+            json={"actual_class": ">50K"},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(patch_resp.status_code, 200)
+        patched = patch_resp.json()
+        self.assertEqual(patched["id"], pred_id)
+        self.assertEqual(patched["predicted_class"], ">50K")
+        self.assertEqual(patched["actual_class"], ">50K")
+        self.assertEqual(patched["source"], "prediction")
+
+        # Estadísticas tras validar: human_validated sube en 1 y pending baja en 1
+        stats_after = self.client.get("/api/v1/train/stats", headers=self.auth_headers).json()
+        self.assertEqual(stats_after["human_validated_predictions"], stats_before["human_validated_predictions"] + 1)
+        self.assertEqual(stats_after["pending_validation_predictions"], stats_before["pending_validation_predictions"] - 1)
+        self.assertEqual(stats_after["trainable_records"], stats_before["trainable_records"] + 1)
+
+        # Verificar que un CSV con esa misma fila ya validada a mano se detecte como duplicada
+        csv_dup_human = (
+            "age,workclass,education_num,marital_status,occupation,relationship,race,sex,capital_gain,capital_loss,hours_per_week,native_country,income\n"
+            "48,Private,15,Married-civ-spouse,Exec-managerial,Husband,White,Male,12345,0,50,United-States,>50K\n"
+        ).encode("utf-8")
+        dup_resp = self.client.post(
+            "/api/v1/train/upload",
+            files={"file": ("dup_human.csv", io.BytesIO(csv_dup_human), "text/csv")},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(dup_resp.status_code, 200)
+        self.assertEqual(dup_resp.json()["inserted_rows"], 0)
+        self.assertEqual(dup_resp.json()["duplicate_rows"], 1)
+
+    def test_18d_upload_excel_semicolon_bom_and_malformed_rows(self):
+        """Tolera CSV guardado en Excel español (separador ';', UTF-8 BOM) y filas con columnas extra sin abortar."""
+        excel_csv = (
+            "\ufeffage;workclass;education_num;marital_status;occupation;relationship;race;sex;capital_gain;capital_loss;hours_per_week;native_country;income\n"
+            "41;Private;13;Married-civ-spouse;Exec-managerial;Husband;White;Male;4321;0;45;United-States;>50K\n"
+            "27;Private;9;Never-married;Sales;Not-in-family;White;Female;0;0;38;United-States;<=50K\n"
+            "41;Private;13;Married-civ-spouse;Exec-managerial;Husband;White;Male;4321;0;45;United-States;>50K\n"
+            "35;Private;10;Never-married;Sales;Not-in-family;White;Male;0;0;40;United-States;<=50K;COLUMNA_EXTRA\n"
+            "35;Private;10;FILA_INCOMPLETA\n"
+        ).encode("utf-8")
+
+        resp = self.client.post(
+            "/api/v1/train/upload",
+            files={"file": ("excel_bolivia.csv", io.BytesIO(excel_csv), "text/csv")},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["total_rows"], 5)
+        self.assertEqual(data["inserted_rows"], 2)
+        self.assertEqual(data["duplicate_rows"], 1)
+        self.assertEqual(data["invalid_rows"], 2)
+        self.assertTrue(any("número de columnas incorrecto" in e for e in data["sample_errors"]))
 
     def test_18c_retrain_unauthenticated_rejected(self):
         """Rechazo con 401 en /retrain si no se suministra token Bearer (Finding 3)."""
@@ -778,18 +876,88 @@ class TestRobustBackendAPI(unittest.TestCase):
                 current_real.is_active = True
             db.commit()
 
+    def _seed_clean_trainable_rows_in_db(self, n_per_class: int = 120):
+        """Inserta registros sintéticos separables con actual_class en la BD SQLite aislada para pruebas de reentrenamiento."""
+        from app.services.dataset_ingestion_service import compute_record_hash
+
+        with SessionLocal() as db:
+            existing_count = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
+            if existing_count >= n_per_class * 2:
+                return
+            rows = []
+            for i in range(n_per_class):
+                inp_low = {
+                    "age": 18 + (i % 15),
+                    "workclass": "Private",
+                    "education_num": 7 + (i % 3),
+                    "marital_status": "Never-married",
+                    "occupation": "Handlers-cleaners",
+                    "relationship": "Own-child",
+                    "race": "White",
+                    "sex": "Female",
+                    "capital_gain": float(i % 50),
+                    "capital_loss": 0.0,
+                    "hours_per_week": 20 + (i % 15),
+                    "native_country": "United-States",
+                }
+                rows.append(
+                    {
+                        "model_version": None,
+                        "input_data": inp_low,
+                        "predicted_class": None,
+                        "actual_class": "<=50K",
+                        "probability": None,
+                        "latency_ms": None,
+                        "source": "csv_upload",
+                        "row_hash": compute_record_hash(inp_low, "<=50K"),
+                    }
+                )
+                inp_high = {
+                    "age": 42 + (i % 20),
+                    "workclass": "Self-emp-inc",
+                    "education_num": 14 + (i % 3),
+                    "marital_status": "Married-civ-spouse",
+                    "occupation": "Exec-managerial",
+                    "relationship": "Husband",
+                    "race": "White",
+                    "sex": "Male",
+                    "capital_gain": float(10000 + i * 25),
+                    "capital_loss": 0.0,
+                    "hours_per_week": 45 + (i % 20),
+                    "native_country": "United-States",
+                }
+                rows.append(
+                    {
+                        "model_version": None,
+                        "input_data": inp_high,
+                        "predicted_class": None,
+                        "actual_class": ">50K",
+                        "probability": None,
+                        "latency_ms": None,
+                        "source": "csv_upload",
+                        "row_hash": compute_record_hash(inp_high, ">50K"),
+                    }
+                )
+            # Evitar colisión con hashes previos
+            existing_h = {h for (h,) in db.query(Prediction.row_hash).filter(Prediction.row_hash.isnot(None)).all()}
+            to_insert = [r for r in rows if r["row_hash"] not in existing_h]
+            if to_insert:
+                db.bulk_insert_mappings(Prediction, to_insert)
+                db.commit()
+
     def test_23_failed_retrain_does_not_leave_uncommitted_model_active(self):
         """Verifica que un fallo durante el commit de reentrenamiento no deje activo un modelo no confirmado (Qodo Finding 1)."""
         from unittest.mock import patch
         from sqlalchemy.orm import Session
         from app.services.retrain_service import run_retrain_pipeline
 
+        self._seed_clean_trainable_rows_in_db(120)
+
         active_version_file = settings.ARTIFACTS_DIR / "active_version.json"
         with open(active_version_file, "r", encoding="utf-8") as f:
             manifest_before = json.load(f)
         version_before = manifest_before["model_version"]
 
-        orig_commit = Session.commit
         def crash_commit(*args, **kwargs):
             raise RuntimeError("Fallo simulado de base de datos durante commit de reentrenamiento")
 
@@ -797,16 +965,22 @@ class TestRobustBackendAPI(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run_retrain_pipeline()
 
-        # Verificar que active_version.json en disco preserva de manera inmutable el modelo previo
         with open(active_version_file, "r", encoding="utf-8") as f:
             manifest_after = json.load(f)
 
         self.assertEqual(manifest_after["model_version"], version_before)
-        # Verificar que ml_service en memoria sigue sirviendo la versión previa autorizada
         self.assertEqual(ml_service.model_version, version_before)
 
-    def test_24_rejected_model_does_not_supersede_valid_retrain(self):
-        """Verifica que un modelo rechazado no supersede ni bloquee un reentrenamiento válido (Qodo Finding 1)."""
+    def test_24_retrain_uses_only_validated_rows_and_not_ai_unvalidated(self):
+        """Verifica que el reentrenamiento lea solo filas con actual_class IS NOT NULL y un rechazado no lo bloquee."""
+        self._seed_clean_trainable_rows_in_db(120)
+
+        with SessionLocal() as db:
+            # Contar filas entrenables vs filas IA pendientes
+            trainable_count = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
+            pending_ai_count = db.query(Prediction).filter(Prediction.actual_class.is_(None)).count()
+            self.assertGreater(pending_ai_count, 0, "Debe existir al menos una predicción IA sin validar para verificar exclusión")
+
         v_rejected = "v_test_rejected_candidate_888"
         with SessionLocal() as db:
             db.query(ModelRun).filter(ModelRun.model_version == v_rejected).delete()
@@ -823,12 +997,12 @@ class TestRobustBackendAPI(unittest.TestCase):
         try:
             from app.services.retrain_service import run_retrain_pipeline
             result = run_retrain_pipeline()
-            self.assertNotEqual(result.get("status"), "superseded")
+            self.assertEqual(result.get("status"), "success")
+            self.assertEqual(result.get("training_rows_used"), trainable_count)
             self.assertNotEqual(result.get("new_model_version"), v_rejected)
         finally:
             with SessionLocal() as db:
                 db.query(ModelRun).filter(ModelRun.model_version == v_rejected).delete()
-                # Asegurar modelo activo real
                 real_active = db.query(ModelRun).filter(ModelRun.is_active == True).first()
                 if not real_active:
                     last_run = db.query(ModelRun).order_by(ModelRun.id.desc()).first()
@@ -841,21 +1015,25 @@ class TestRobustBackendAPI(unittest.TestCase):
         from unittest.mock import patch
         import shutil
 
-        # Crear un dataset en estado uploaded
+        self._seed_clean_trainable_rows_in_db(120)
+
         with SessionLocal() as db:
             ds = TrainingDataset(
                 filename="test_dataset_retry.csv",
                 row_count=100,
+                total_rows=100,
+                inserted_rows=100,
+                duplicate_rows=0,
+                invalid_rows=0,
                 file_size_bytes=1024,
                 status="uploaded",
-                notes="adult.csv",
+                notes="db_only_test",
             )
             db.add(ds)
             db.commit()
             db.refresh(ds)
             ds_id = ds.id
 
-        # Simular fallo en shutil.copyfile durante la fase de publicación en disco (después de DB commit)
         def crash_copyfile(*args, **kwargs):
             raise OSError("Fallo simulado de disco durante copia de artefactos de compatibilidad")
 
@@ -865,7 +1043,6 @@ class TestRobustBackendAPI(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     run_retrain_pipeline(dataset_id=ds_id)
 
-            # Verificar que el dataset fue restaurado a "uploaded" para permitir reintentos automáticos
             with SessionLocal() as db:
                 ds_check = db.query(TrainingDataset).filter(TrainingDataset.id == ds_id).first()
                 self.assertIsNotNone(ds_check)
@@ -874,6 +1051,46 @@ class TestRobustBackendAPI(unittest.TestCase):
             with SessionLocal() as db:
                 db.query(TrainingDataset).filter(TrainingDataset.id == ds_id).delete()
                 db.commit()
+
+    def test_26_list_and_switch_model_versions_in_realtime(self):
+        """Verifica que GET /models liste versiones y POST /models/{v}/activate alterne el modelo y sus métricas en vivo."""
+        models_resp = self.client.get("/api/v1/models")
+        self.assertEqual(models_resp.status_code, 200)
+        models = models_resp.json()
+        activatable = [m for m in models if m["can_activate"]]
+        self.assertGreaterEqual(len(activatable), 2, "Debe haber al menos 2 versiones activables tras el reentrenamiento")
+
+        current_serving = next(m for m in activatable if m["is_serving"])
+        other_model = next(m for m in activatable if not m["is_serving"])
+
+        # Sin autenticación debe devolver 401
+        unauth = self.client.post(f"/api/v1/models/{other_model['model_version']}/activate")
+        self.assertEqual(unauth.status_code, 401)
+
+        # Alternar al otro modelo en vivo
+        act_resp = self.client.post(
+            f"/api/v1/models/{other_model['model_version']}/activate",
+            headers=self.auth_headers,
+        )
+        self.assertEqual(act_resp.status_code, 200)
+        act_data = act_resp.json()
+        self.assertEqual(act_data["active_model_version"], other_model["model_version"])
+        self.assertEqual(act_data["previous_model_version"], current_serving["model_version"])
+
+        # Verificar que GET /metrics refleja inmediatamente la versión y métricas del modelo recién activado
+        metrics_after = self.client.get("/api/v1/metrics").json()
+        self.assertEqual(metrics_after["model_version"], other_model["model_version"])
+        self.assertAlmostEqual(metrics_after["threshold"], other_model["threshold"], places=3)
+        self.assertAlmostEqual(metrics_after["metrics"]["mcc"], other_model["metrics"]["mcc"], places=3)
+
+        # Volver a alternar a la versión anterior y confirmar que las métricas cambian nuevamente
+        act_back = self.client.post(
+            f"/api/v1/models/{current_serving['model_version']}/activate",
+            headers=self.auth_headers,
+        )
+        self.assertEqual(act_back.status_code, 200)
+        metrics_back = self.client.get("/api/v1/metrics").json()
+        self.assertEqual(metrics_back["model_version"], current_serving["model_version"])
 
 
 if __name__ == "__main__":

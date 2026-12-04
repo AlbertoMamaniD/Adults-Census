@@ -1,9 +1,11 @@
 /**
- * HISTORYTABLE.JS — Módulo 3: Historial Paginado y Auditoría en Supabase
- * Diseñado para comités de cumplimiento y trazabilidad regulatoria bancaria.
+ * HISTORYTABLE.JS — Módulo 3: Historial Unificado en BD y Validación Humana (IA vs REAL)
+ * - Muestra las 2 columnas de resultado: Resultado IA (predicted_class) y Resultado REAL (actual_class).
+ * - Permite ingresar o corregir el resultado REAL a mano para habilitar registros al reentrenamiento.
  */
 
 import { apiService } from '../services/apiService.js';
+import { loadTrainingStats } from './retrainCenter.js';
 
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';
@@ -45,8 +47,9 @@ export function renderHistoryTable(containerId) {
     container.dataset = {};
   }
   container.dataset.offset = '0';
+  container.dataset.filterSource = 'all';
+  container.dataset.filterValidation = 'all';
 
-  // Suscribirse a eventos globales de desautenticación para purgar registros de la vista inmediatamente (Qodo Finding 1)
   if (typeof window !== 'undefined' && !container.__hasLogoutListener) {
     window.addEventListener('auth:logout', () => {
       clearHistoryView(container);
@@ -64,9 +67,9 @@ export function renderHistoryTable(containerId) {
         </svg>
       </div>
       <div class="bank-callout-text">
-        <h4>Libro de Auditoría y Trazabilidad Transaccional (Supabase PostgreSQL)</h4>
+        <h4>Libro de Auditoría y Validación Humana (Resultado IA vs Resultado REAL)</h4>
         <p>
-          En estricto apego a las directivas de gobernanza y Basilea III, todas las solicitudes procesadas por la API quedan registradas de manera inmutable con sus 12 parámetros de entrada, el veredicto del modelo, la probabilidad y la latencia del cálculo.
+          Cada registro en <code>predictions</code> conserva dos columnas de resultado: el <strong>Resultado IA</strong> (generado automáticamente en <code>/predict</code>, vacío en cargas CSV) y el <strong>Resultado REAL</strong> (cargado por CSV o confirmado a mano por un analista). Al reentrenar, el sistema utiliza <strong>exclusivamente filas con Resultado REAL confirmado</strong>.
         </p>
       </div>
     </div>
@@ -76,14 +79,24 @@ export function renderHistoryTable(containerId) {
         <div>
           <h2 class="card-title">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 14 14"></polyline></svg>
-            Auditoría de Evaluaciones Crediticias
+            Auditoría y Validación de Registros en Base de Datos
           </h2>
-          <p class="card-subtitle" style="margin: 0;">Registro histórico en tiempo real conectado a base de datos relacional en la nube.</p>
+          <p class="card-subtitle" style="margin: 0;">Asigne el resultado REAL a mano sobre las predicciones de IA para habilitarlas en futuros reentrenamientos.</p>
         </div>
-        <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <div class="history-filters">
+          <select id="history-filter-source" class="history-filter-select" aria-label="Filtrar por origen">
+            <option value="all">Origen: Todos</option>
+            <option value="prediction">Solo Predicciones IA</option>
+            <option value="csv_upload">Solo Cargas CSV</option>
+          </select>
+          <select id="history-filter-validation" class="history-filter-select" aria-label="Filtrar por estado de validación real">
+            <option value="all">Resultado REAL: Todos</option>
+            <option value="pending">Pendientes de Validar</option>
+            <option value="validated">Con Resultado REAL</option>
+          </select>
           <button type="button" id="btn-refresh-history" class="btn btn-secondary btn-sm">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
-            Refrescar Historial
+            Refrescar
           </button>
         </div>
       </div>
@@ -93,25 +106,25 @@ export function renderHistoryTable(containerId) {
         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="margin: 0 auto 1rem; color: var(--color-warning);"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
         <h3 style="margin-bottom: 0.5rem; color: var(--color-primary-900);">Módulo Restringido — Autenticación Requerida</h3>
         <p style="font-size: var(--font-size-sm); color: var(--color-primary-600); max-width: 32rem; margin: 0 auto 1.25rem; line-height: 1.5;">
-          Por directivas de secreto bancario y protección de datos financieros, la consulta del historial de clientes requiere inicio de sesión de analista con token criptográfico JWT Bearer.
+          Por directivas de secreto bancario y protección de datos financieros, la consulta y validación manual del historial requiere inicio de sesión con token JWT Bearer.
         </p>
         <button type="button" id="btn-login-history" class="btn btn-primary btn-sm">
           Iniciar Sesión como Analista Financiero
         </button>
       </div>
 
-      <!-- Tabla de Datos Bancaria -->
+      <!-- Tabla de Datos Bancaria (2 columnas de resultado: IA y REAL) -->
       <div id="history-table-wrapper" class="table-responsive">
-        <table class="data-table">
+        <table class="data-table compact">
           <thead>
             <tr>
-              <th style="width: 5rem;">Nº Solicitud</th>
-              <th>Fecha y Hora (UTC)</th>
-              <th>Versión IA</th>
+              <th style="width: 4.5rem;">ID</th>
+              <th>Fecha (UTC)</th>
+              <th>Origen</th>
               <th>Perfil Evaluado (Edad / Cargo / Estudios)</th>
-              <th>Probabilidad</th>
-              <th>Dictamen de Riesgo</th>
-              <th>Latencia</th>
+              <th>Prob. IA</th>
+              <th>Resultado IA</th>
+              <th>Resultado REAL (Humano / CSV)</th>
             </tr>
           </thead>
           <tbody id="history-tbody">
@@ -135,26 +148,40 @@ export function renderHistoryTable(containerId) {
     </div>
   `;
 
-  let currentOffset = 0;
   const pageLimit = 15;
 
   const btnRefresh = container.querySelector('#btn-refresh-history');
   const btnPrev = container.querySelector('#btn-prev-page');
   const btnNext = container.querySelector('#btn-next-page');
   const btnLoginHistory = container.querySelector('#btn-login-history');
+  const filterSource = container.querySelector('#history-filter-source');
+  const filterValidation = container.querySelector('#history-filter-validation');
+  const tbody = container.querySelector('#history-tbody');
 
   btnRefresh.addEventListener('click', () => {
     const curOff = parseInt(container.dataset.offset || '0', 10);
-    loadHistory(container, pageLimit, curOff);
+    loadHistory(container, pageLimit, curOff, false, true);
   });
   btnLoginHistory?.addEventListener('click', () => window.openLoginModal?.());
+
+  filterSource?.addEventListener('change', () => {
+    container.dataset.filterSource = filterSource.value;
+    container.dataset.offset = '0';
+    loadHistory(container, pageLimit, 0, false, true);
+  });
+
+  filterValidation?.addEventListener('change', () => {
+    container.dataset.filterValidation = filterValidation.value;
+    container.dataset.offset = '0';
+    loadHistory(container, pageLimit, 0, false, true);
+  });
 
   btnPrev.addEventListener('click', () => {
     let curOff = parseInt(container.dataset.offset || '0', 10);
     if (curOff >= pageLimit) {
       curOff -= pageLimit;
       container.dataset.offset = String(curOff);
-      loadHistory(container, pageLimit, curOff);
+      loadHistory(container, pageLimit, curOff, false, true);
     }
   });
 
@@ -162,13 +189,42 @@ export function renderHistoryTable(containerId) {
     let curOff = parseInt(container.dataset.offset || '0', 10);
     curOff += pageLimit;
     container.dataset.offset = String(curOff);
-    loadHistory(container, pageLimit, curOff);
+    loadHistory(container, pageLimit, curOff, false, true);
+  });
+
+  // Delegación de eventos para botones de validación manual (Resultado REAL)
+  tbody.addEventListener('click', async (e) => {
+    const btn = e.target.closest ? e.target.closest('button[data-action="set-actual"]') : null;
+    if (!btn) return;
+
+    const predId = btn.getAttribute('data-pred-id');
+    const actualVal = btn.getAttribute('data-actual-val');
+    if (!predId || !actualVal) return;
+
+    const rowEl = btn.closest('tr');
+    const siblingBtns = rowEl ? rowEl.querySelectorAll('button[data-action="set-actual"]') : [btn];
+    siblingBtns.forEach((b) => { b.disabled = true; });
+
+    try {
+      await apiService.updateActualClass(predId, actualVal);
+      window.showToast?.(
+        `Registro #${predId}: Resultado REAL "${actualVal}" guardado. Habilitado para reentrenamiento.`,
+        'success'
+      );
+      const curOff = parseInt(container.dataset.offset || '0', 10);
+      await loadHistory(container, pageLimit, curOff, true, true);
+      const retrainPane = document.getElementById('tab-retrain');
+      if (retrainPane) loadTrainingStats(retrainPane);
+    } catch (err) {
+      window.showToast?.(`Error al registrar resultado real: ${err.message}`, 'error');
+      siblingBtns.forEach((b) => { b.disabled = false; });
+    }
   });
 
   loadHistory(container, pageLimit, 0);
 }
 
-export async function loadHistory(container, limit = 15, offset = null, isSilent = false) {
+export async function loadHistory(container, limit = 15, offset = null, isSilent = false, forceRender = false) {
   const unauthBox = container.querySelector('#history-unauth');
   const tableWrapper = container.querySelector('#history-table-wrapper');
   const tbody = container.querySelector('#history-tbody');
@@ -177,14 +233,15 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
   const btnNext = container.querySelector('#btn-next-page');
   const btnRefresh = container.querySelector('#btn-refresh-history');
 
-  // Si no se suministra un offset específico, conservar la página actual del usuario
   const storedOffset = parseInt(container?.dataset?.offset || '0', 10);
   const effectiveOffset = (offset !== null && offset !== undefined) ? offset : storedOffset;
+  const sourceFilter = container?.dataset?.filterSource || 'all';
+  const validationFilter = container?.dataset?.filterValidation || 'all';
+
   if (container?.dataset) {
     container.dataset.offset = String(effectiveOffset);
   }
 
-  // Verificar autenticación: si no está autenticado, purgar tabla inmediatamente (Qodo Finding 1)
   if (!apiService.isAuthenticated()) {
     clearHistoryView(container);
     return;
@@ -194,8 +251,6 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
   tableWrapper.classList.remove('hidden');
 
   const requestId = ++activeHistoryRequestId;
-
-  // Si ya hay filas reales renderizadas, realizar la recarga silenciosa en segundo plano
   const hasExistingRows = tbody && tbody.querySelectorAll('tr[data-id]').length > 0;
   const shouldBeSilent = isSilent || hasExistingRows;
 
@@ -208,15 +263,16 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
       tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2rem;">Cargando registros desde Supabase...</td></tr>`;
     }
 
-    const resp = await apiService.getHistory(limit, effectiveOffset);
+    const resp = await apiService.getHistory(limit, effectiveOffset, {
+      source: sourceFilter,
+      validation_status: validationFilter,
+    });
 
-    // Si el usuario cerró sesión mientras la petición estaba en vuelo, purgar y abortar (Qodo Finding 1)
     if (!apiService.isAuthenticated()) {
       clearHistoryView(container);
       return;
     }
 
-    // Verificar si la respuesta corresponde a la solicitud activa y página seleccionada (Qodo Finding 4)
     const currentDatasetOffset = parseInt(container?.dataset?.offset || '0', 10);
     if (requestId !== activeHistoryRequestId || currentDatasetOffset !== effectiveOffset) {
       return;
@@ -226,42 +282,70 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
     const count = items.length;
 
     if (items.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2.5rem; color: var(--color-primary-600); font-size: var(--font-size-body);">No se encontraron solicitudes registradas en este rango.</td></tr>`;
-      countLabel.textContent = effectiveOffset === 0 ? 'Sin registros históricos registrados' : `Página vacía (desplazamiento: ${effectiveOffset})`;
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2.5rem; color: var(--color-primary-600); font-size: var(--font-size-body);">No se encontraron registros para el filtro seleccionado.</td></tr>`;
+      countLabel.textContent = effectiveOffset === 0 ? 'Sin registros en este filtro' : `Página vacía (desplazamiento: ${effectiveOffset})`;
       btnPrev.disabled = effectiveOffset === 0;
       btnNext.disabled = true;
       return;
     }
 
-    // Verificar si los IDs actuales son idénticos para evitar re-render innecesario
-    const currentIds = Array.from(tbody.querySelectorAll('tr[data-id]')).map(el => el.getAttribute('data-id')).join(',');
-    const newIds = items.map(r => String(r.id)).join(',');
+    const currentSig = Array.from(tbody.querySelectorAll('tr[data-id]'))
+      .map((el) => `${el.getAttribute('data-id')}:${el.getAttribute('data-actual') || ''}`)
+      .join(',');
+    const newSig = items.map((r) => `${r.id}:${r.actual_class || ''}`).join(',');
 
-    if (currentIds !== newIds) {
-      tbody.innerHTML = items.map(row => {
-        const isSolvent = row.predicted_class === '>50K';
-        const badgeClass = isSolvent ? 'badge-positive' : 'badge-negative';
-        const badgeText = isSolvent ? 'CALIFICA (>50K)' : 'NO CALIFICA (<=50K)';
-        const probPct = (row.probability * 100).toFixed(1);
+    if (forceRender || currentSig !== newSig) {
+      tbody.innerHTML = items.map((row) => {
+        const isCsv = row.source === 'csv_upload';
+        const originBadge = isCsv
+          ? '<span class="badge badge-neutral">Carga CSV</span>'
+          : `<span class="badge badge-bank">IA (${escapeHtml(row.model_version || 'v_latest')})</span>`;
+
+        const hasAiPred = row.predicted_class === '>50K' || row.predicted_class === '<=50K';
+        const isAiSolvent = row.predicted_class === '>50K';
+        const aiCellHtml = hasAiPred
+          ? `<span class="badge ${isAiSolvent ? 'badge-positive' : 'badge-negative'}">${isAiSolvent ? 'CALIFICA (>50K)' : 'NO CALIFICA (<=50K)'}</span>`
+          : '<span class="badge badge-neutral" title="Ingresado desde CSV sin inferencia IA">— (Carga CSV)</span>';
+
+        const probCellHtml = (row.probability !== null && row.probability !== undefined)
+          ? `<div style="font-weight: 700; color: ${isAiSolvent ? 'var(--color-positive)' : 'var(--color-negative)'}; font-size: 0.9375rem;">${escapeHtml((row.probability * 100).toFixed(1))}%</div>`
+          : '<span style="color: var(--color-primary-400); font-size: 0.8125rem;">N/A</span>';
+
+        const actualVal = row.actual_class;
+        let actualBadgeHtml = '<span class="badge badge-warning">Pendiente (Excluido)</span>';
+        if (actualVal === '>50K') {
+          actualBadgeHtml = '<span class="badge badge-positive">REAL: &gt;50K</span>';
+        } else if (actualVal === '<=50K') {
+          actualBadgeHtml = '<span class="badge badge-negative">REAL: &lt;=50K</span>';
+        }
+
         const dateStr = new Date(row.created_at).toLocaleString();
         const inp = row.input_data || {};
 
         return `
-          <tr data-id="${escapeHtml(row.id)}">
+          <tr data-id="${escapeHtml(row.id)}" data-actual="${escapeHtml(actualVal || '')}">
             <td><strong style="color: var(--color-accent-600); font-weight: 700;">#${escapeHtml(row.id)}</strong></td>
-            <td style="white-space: nowrap; font-size: 0.875rem;">${escapeHtml(dateStr)}</td>
-            <td><span class="badge badge-neutral" style="font-size: 0.75rem;">${escapeHtml(row.model_version || 'v_latest')}</span></td>
-            <td style="font-size: 0.875rem;">
-              <strong style="color: var(--color-primary-900);">${escapeHtml(inp.age || '--')} años</strong> | ${escapeHtml(inp.occupation || 'N/A')}<br/>
-              <span style="color: var(--color-primary-600); font-size: 0.8125rem;">${escapeHtml(inp.workclass || 'N/A')} • ${escapeHtml(inp.education_num || '--')} años estudio</span>
+            <td style="white-space: nowrap; font-size: 0.8125rem;">${escapeHtml(dateStr)}</td>
+            <td>${originBadge}</td>
+            <td style="font-size: 0.85rem;">
+              <strong style="color: var(--color-primary-900);">${escapeHtml(inp.age ?? '--')} años</strong> | ${escapeHtml(inp.occupation || 'N/A')}<br/>
+              <span style="color: var(--color-primary-600); font-size: 0.78rem;">${escapeHtml(inp.workclass || 'N/A')} • ${escapeHtml(inp.education_num ?? '--')} años estudio • ${escapeHtml(inp.hours_per_week ?? '--')}h/sem</span>
             </td>
+            <td>${probCellHtml}</td>
+            <td>${aiCellHtml}</td>
             <td>
-              <div style="font-weight: 700; color: ${isSolvent ? 'var(--color-positive)' : 'var(--color-negative)'}; font-size: 0.9375rem;">
-                ${escapeHtml(probPct)}%
+              <div class="actual-class-cell">
+                <div>${actualBadgeHtml}</div>
+                <div class="actual-class-actions">
+                  <button type="button" class="btn-validate pos ${actualVal === '>50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val=">50K" title="Confirmar resultado REAL como >50K">
+                    &gt;50K
+                  </button>
+                  <button type="button" class="btn-validate neg ${actualVal === '<=50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val="<=50K" title="Confirmar resultado REAL como <=50K">
+                    &lt;=50K
+                  </button>
+                </div>
               </div>
             </td>
-            <td><span class="badge ${badgeClass}">${badgeText}</span></td>
-            <td style="font-size: 0.875rem; color: var(--color-primary-700); font-weight: 500;">${escapeHtml(row.latency_ms?.toFixed(1) || '--')} ms</td>
           </tr>
         `;
       }).join('');

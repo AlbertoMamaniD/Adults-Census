@@ -1,6 +1,8 @@
 /**
- * RETRAINCENTER.JS — Módulo 4: Carga de Datos y Reentrenamiento Continuo MLOps
- * Permite adaptar el scoring a cambios macroeconómicos y nuevos lotes de clientes.
+ * RETRAINCENTER.JS — Módulo 4: Ingesta CSV a BD y Reentrenamiento Continuo MLOps
+ * - Cero archivos CSV para entrenar: cada fila válida nueva se almacena en la tabla `predictions`.
+ * - Validación fila por fila con reporte exacto de: enviadas, cargadas, duplicadas e inválidas.
+ * - Reentrenamiento EXCLUSIVO desde la BD usando filas con resultado REAL (CSV + validadas a mano).
  */
 
 import { apiService } from '../services/apiService.js';
@@ -21,9 +23,9 @@ export function renderRetrainCenter(containerId) {
         </svg>
       </div>
       <div class="bank-callout-text">
-        <h4>Actualización Continua del Scoring Crediticio (Ciclo MLOps)</h4>
+        <h4>Ingesta Directa en Base de Datos y Reentrenamiento Validado (CRISP-ML(Q))</h4>
         <p>
-          Las condiciones económicas y los perfiles de mora evolucionan con el tiempo (<em>Data Drift</em>). Esta consola permite al equipo de analistas ingresar nuevos lotes de solicitudes con datos de pago reales para recalibrar los pesos del clasificador y actualizar el umbral óptimo de corte, realizando una promoción atómica sin interrumpir las operaciones en ventanilla (<em>Zero-Downtime Deployment</em>).
+          El sistema <strong>no entrena desde archivos en disco</strong>. Cada CSV cargado se valida <strong>fila por fila</strong> contra la base de datos (descartando duplicados y filas inválidas) e inserta solo registros nuevos en <code>predictions</code>. El reentrenamiento utiliza <strong>exclusivamente registros con resultado REAL confirmado</strong> (cargas CSV + predicciones validadas manualmente por un humano), excluyendo predicciones no validadas de la IA.
         </p>
       </div>
     </div>
@@ -34,27 +36,54 @@ export function renderRetrainCenter(containerId) {
           <div>
             <h2 class="card-title">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
-              Centro de Reentrenamiento y Gobernanza de Modelos
+              Centro de Datos en BD y Reentrenamiento MLOps
             </h2>
-            <p class="card-subtitle" style="margin: 0;">Ingesta de nuevos datos censales, partición estratificada 80/20 y switch atómico de versión.</p>
+            <p class="card-subtitle" style="margin: 0;">Ingesta incremental fila por fila a Supabase PostgreSQL y entrenamiento solo con ground truth humano.</p>
           </div>
+          <button type="button" id="btn-refresh-db-stats" class="btn btn-secondary btn-sm">
+            Actualizar Contadores BD
+          </button>
         </div>
 
         <!-- Alerta de Autenticación si no hay token -->
         <div id="retrain-auth-alert" class="hidden" style="background-color: var(--color-warning-bg); border: 1px solid var(--color-warning-border); padding: 1rem; border-radius: var(--radius-md); margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: center;">
           <div style="display: flex; align-items: center; gap: 0.75rem; color: var(--color-warning-hover); font-size: var(--font-size-sm);">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
-            <span><strong>Control de Seguridad Bancaria:</strong> Se requiere autorización de analista con token JWT para subir nuevos lotes o iniciar el reentrenamiento.</span>
+            <span><strong>Control de Seguridad Bancaria:</strong> Se requiere autorización de analista con token JWT para cargar lotes a la BD o iniciar el reentrenamiento.</span>
           </div>
           <button type="button" id="btn-login-retrain" class="btn btn-secondary btn-sm">Iniciar Sesión</button>
         </div>
 
+        <!-- Resumen en Vivo de la Tabla predictions en BD -->
+        <div class="db-stats-grid" id="db-stats-grid">
+          <div class="db-stat-card">
+            <span class="db-stat-label">Total Filas en BD</span>
+            <div class="db-stat-value" id="stat-total-records">--</div>
+            <span class="db-stat-hint">Registros totales en tabla predictions</span>
+          </div>
+          <div class="db-stat-card">
+            <span class="db-stat-label">Cargas CSV (REAL)</span>
+            <div class="db-stat-value" id="stat-csv-records">--</div>
+            <span class="db-stat-hint">IA = NULL • REAL = poblado desde CSV</span>
+          </div>
+          <div class="db-stat-card">
+            <span class="db-stat-label">Predicciones Validadas a Mano</span>
+            <div class="db-stat-value" id="stat-human-validated">--</div>
+            <span class="db-stat-hint" id="stat-pending-hint">Pendientes de validar (excluidas): --</span>
+          </div>
+          <div class="db-stat-card highlight">
+            <span class="db-stat-label">Listas para Entrenar (REAL)</span>
+            <div class="db-stat-value" id="stat-trainable-records">--</div>
+            <span class="db-stat-hint" id="stat-class-split">&gt;50K: -- • &lt;=50K: --</span>
+          </div>
+        </div>
+
         <div style="display: grid; grid-template-columns: 1fr; gap: 1.5rem;">
-          <!-- 1. Zona Drag & Drop para Cargar CSV -->
+          <!-- 1. Zona Drag & Drop para Cargar CSV hacia la Base de Datos -->
           <div>
             <label class="form-label">
-              1. Carga de Nuevo Lote de Clientes (.CSV)
-              <span class="badge badge-neutral">Máx 50 MB</span>
+              1. Carga Incremental de Lote (.CSV) hacia la Base de Datos
+              <span class="badge badge-neutral">Validación Fila por Fila • Sin Archivos en Disco</span>
             </label>
             <div id="csv-dropzone" class="dropzone">
               <div class="dropzone-icon">
@@ -67,27 +96,27 @@ export function renderRetrainCenter(containerId) {
               <p style="font-weight: var(--font-weight-semibold); margin-bottom: 0.25rem; color: var(--color-primary-800);">
                 Arrastre y suelte su archivo CSV aquí, o <span style="color: var(--color-accent-600); text-decoration: underline;">seleccione desde su equipo</span>
               </p>
-              <p style="font-size: var(--font-size-micro); color: var(--color-primary-500); margin: 0; max-width: 30rem; margin: 0 auto;">
-                El archivo debe contener las 12 columnas socioeconómicas y la columna objetivo 'income' (&gt;50K / &lt;=50K) para su validación de esquema bancario.
+              <p style="font-size: var(--font-size-micro); color: var(--color-primary-500); margin: 0 auto; max-width: 34rem;">
+                El sistema revisa fila por fila contra la BD: las filas inválidas y duplicadas se contabilizan sin cargarse; solo las filas nuevas y válidas se insertan en <code>predictions</code> con resultado REAL.
               </p>
               <input type="file" id="csv-file-input" accept=".csv" class="hidden" />
             </div>
             <div id="upload-status" style="margin-top: 0.75rem; font-size: var(--font-size-sm);" class="hidden"></div>
           </div>
 
-          <!-- 2. Botón de Disparo de Re-entrenamiento -->
+          <!-- 2. Botón de Disparo de Re-entrenamiento desde la Base de Datos -->
           <div style="display: flex; justify-content: space-between; align-items: center; padding-top: 1.25rem; border-top: 1px solid var(--color-primary-200); flex-wrap: wrap; gap: 1rem;">
             <div>
               <strong style="color: var(--color-primary-900); font-size: var(--font-size-sm); display: block; margin-bottom: 0.2rem;">
-                2. Ejecutar Pipeline de Reentrenamiento Automático:
+                2. Entrenar / Reentrenar Modelo desde la Base de Datos:
               </strong>
-              <p style="font-size: var(--font-size-micro); color: var(--color-primary-500); margin: 0; max-width: 32rem;">
-                Ajusta el algoritmo HistGradientBoosting, calibra el nuevo umbral robusto contra la función de costo 3:1 y registra el nuevo modelo en Supabase.
+              <p style="font-size: var(--font-size-micro); color: var(--color-primary-500); margin: 0; max-width: 36rem;">
+                Lee únicamente los registros con columna <strong>REAL</strong> confirmada (CSV + predicciones validadas a mano), calibra el umbral óptimo contra el costo 3:1 y despliega la nueva versión en vivo.
               </p>
             </div>
-            <button type="button" id="btn-start-retrain" class="btn btn-primary" style="min-width: 14rem;">
+            <button type="button" id="btn-start-retrain" class="btn btn-primary" style="min-width: 15rem;">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-              Iniciar Reentrenamiento
+              Entrenar desde Base de Datos
             </button>
           </div>
         </div>
@@ -106,7 +135,7 @@ export function renderRetrainCenter(containerId) {
           </div>
 
           <div id="ws-terminal" class="log-stream-terminal">
-            <div style="color: #64748b;">[SISTEMA BANCARIO] Esperando inicio del ciclo de reentrenamiento MLOps...</div>
+            <div style="color: #64748b;">[SISTEMA BANCARIO] Esperando carga de lote o inicio de entrenamiento desde Base de Datos...</div>
           </div>
         </div>
       </section>
@@ -114,6 +143,47 @@ export function renderRetrainCenter(containerId) {
   `;
 
   setupRetrainEvents(container);
+  loadTrainingStats(container);
+}
+
+export async function loadTrainingStats(container) {
+  if (!container) return;
+  const authAlert = container.querySelector('#retrain-auth-alert');
+  const elTotal = container.querySelector('#stat-total-records');
+  const elCsv = container.querySelector('#stat-csv-records');
+  const elHuman = container.querySelector('#stat-human-validated');
+  const elPendingHint = container.querySelector('#stat-pending-hint');
+  const elTrainable = container.querySelector('#stat-trainable-records');
+  const elClassSplit = container.querySelector('#stat-class-split');
+
+  if (!apiService.isAuthenticated()) {
+    authAlert?.classList.remove('hidden');
+    if (elTotal) elTotal.textContent = '--';
+    if (elCsv) elCsv.textContent = '--';
+    if (elHuman) elHuman.textContent = '--';
+    if (elPendingHint) elPendingHint.textContent = 'Inicie sesión para consultar la BD';
+    if (elTrainable) elTrainable.textContent = '--';
+    if (elClassSplit) elClassSplit.textContent = '>50K: -- • <=50K: --';
+    return;
+  }
+
+  authAlert?.classList.add('hidden');
+
+  try {
+    const stats = await apiService.getTrainingStats();
+    if (elTotal) elTotal.textContent = Number(stats.total_records || 0).toLocaleString();
+    if (elCsv) elCsv.textContent = Number(stats.csv_records || 0).toLocaleString();
+    if (elHuman) elHuman.textContent = Number(stats.human_validated_predictions || 0).toLocaleString();
+    if (elPendingHint) {
+      elPendingHint.textContent = `Pendientes sin validar (excluidas): ${Number(stats.pending_validation_predictions || 0).toLocaleString()}`;
+    }
+    if (elTrainable) elTrainable.textContent = Number(stats.trainable_records || 0).toLocaleString();
+    if (elClassSplit) {
+      elClassSplit.textContent = `>50K: ${Number(stats.trainable_positive || 0).toLocaleString()} • <=50K: ${Number(stats.trainable_negative || 0).toLocaleString()}`;
+    }
+  } catch (err) {
+    console.warn('[RetrainCenter] No se pudieron cargar estadísticas de BD:', err);
+  }
 }
 
 function setupRetrainEvents(container) {
@@ -121,6 +191,7 @@ function setupRetrainEvents(container) {
   const fileInput = container.querySelector('#csv-file-input');
   const uploadStatus = container.querySelector('#upload-status');
   const btnStartRetrain = container.querySelector('#btn-start-retrain');
+  const btnRefreshStats = container.querySelector('#btn-refresh-db-stats');
   const terminal = container.querySelector('#ws-terminal');
   const progressBar = container.querySelector('#retrain-progress-bar');
   const wsBadge = container.querySelector('#ws-status-badge');
@@ -128,16 +199,18 @@ function setupRetrainEvents(container) {
   const btnLoginRetrain = container.querySelector('#btn-login-retrain');
 
   btnLoginRetrain?.addEventListener('click', () => window.openLoginModal?.());
+  btnRefreshStats?.addEventListener('click', () => loadTrainingStats(container));
 
   // Verificar estado de autenticación
   if (!apiService.isAuthenticated()) {
     authAlert.classList.remove('hidden');
   }
 
-  // Escuchar evento global de logout para actualizar advertencia de autenticación (Qodo Finding 1)
+  // Escuchar evento global de logout
   if (typeof window !== 'undefined' && !container.__hasLogoutListener) {
     window.addEventListener('auth:logout', () => {
       authAlert.classList.remove('hidden');
+      loadTrainingStats(container);
     });
     container.__hasLogoutListener = true;
   }
@@ -158,17 +231,22 @@ function setupRetrainEvents(container) {
     e.preventDefault();
     dropzone.classList.remove('dragover');
     if (e.dataTransfer.files.length > 0) {
-      handleFileUpload(e.dataTransfer.files[0], uploadStatus, (id) => { currentUploadedDatasetId = id; });
+      handleFileUpload(e.dataTransfer.files[0], uploadStatus, container, (id) => {
+        currentUploadedDatasetId = id;
+      });
     }
   });
 
   fileInput.addEventListener('change', (e) => {
     if (e.target.files.length > 0) {
-      handleFileUpload(e.target.files[0], uploadStatus, (id) => { currentUploadedDatasetId = id; });
+      handleFileUpload(e.target.files[0], uploadStatus, container, (id) => {
+        currentUploadedDatasetId = id;
+      });
+      fileInput.value = '';
     }
   });
 
-  // Botón Reentrenar
+  // Botón Reentrenar desde BD
   btnStartRetrain.addEventListener('click', async () => {
     if (!apiService.isAuthenticated()) {
       window.showToast?.('Se requiere autenticación para reentrenar el modelo.', 'error');
@@ -180,13 +258,12 @@ function setupRetrainEvents(container) {
     terminal.innerHTML = '';
     const initLine = document.createElement('div');
     initLine.style.color = '#38bdf8';
-    initLine.textContent = '[INICIO] Estableciendo canal WebSocket seguro y preparando pipeline CRISP-ML(Q)...';
+    initLine.textContent = '[INICIO] Conectando WebSocket y consultando registros con resultado REAL en Base de Datos...';
     terminal.appendChild(initLine);
     progressBar.style.width = '5%';
     wsBadge.textContent = 'Conectando...';
     wsBadge.className = 'badge badge-warning';
 
-    // Abrir WebSocket para streaming en tiempo real
     apiService.connectWebSocket(
       (data) => {
         wsBadge.textContent = 'En Ejecución';
@@ -213,27 +290,45 @@ function setupRetrainEvents(container) {
           progressBar.style.width = '100%';
           wsBadge.textContent = 'Completado';
           wsBadge.className = 'badge badge-positive';
-          currentUploadedDatasetId = null; // Reiniciar lote para que futuros reentrenamientos usen el dataset base completo a menos que se suba otro archivo
+          currentUploadedDatasetId = null;
 
-          // Sincronizar en vivo el nuevo modelo y umbral con todos los módulos
           const payload = data.payload || {};
-          const newModel = payload.new_model_version;
-          const newThresh = payload.threshold;
-          if (newModel) {
-            stateService.setSystemStatus(true, newModel, newThresh);
+          if (payload.new_model_version) {
+            stateService.setSystemStatus(true, payload.new_model_version, payload.threshold);
           }
 
-          // Refrescar métricas e historial en segundo plano
           const metricsPane = document.getElementById('tab-metrics');
-          if (metricsPane) {
-            loadMetricsData(metricsPane);
-          }
-          const histPane = document.getElementById('tab-history');
-          if (histPane) {
-            loadHistory(histPane, 15, 0, true);
-          }
+          if (metricsPane) loadMetricsData(metricsPane, true);
 
-          window.showToast?.('Reentrenamiento completado con éxito. Modelo activado en vivo.', 'success');
+          const histPane = document.getElementById('tab-history');
+          if (histPane) loadHistory(histPane, 15, 0, true);
+
+          loadTrainingStats(container);
+          window.showToast?.('Entrenamiento desde BD completado y modelo activado en vivo.', 'success');
+        } else if (stage === 'model_switched') {
+          logLine.style.color = '#38bdf8';
+          const strongTag = document.createElement('strong');
+          strongTag.textContent = '[MODELO ALTERNADO] ';
+          logLine.appendChild(strongTag);
+          logLine.appendChild(document.createTextNode(msg));
+
+          const payload = data.payload || {};
+          if (payload.new_model_version) {
+            stateService.setSystemStatus(true, payload.new_model_version, payload.threshold);
+          }
+          const metricsPane = document.getElementById('tab-metrics');
+          if (metricsPane) loadMetricsData(metricsPane, true);
+        } else if (stage === 'rejected' || stage === 'superseded') {
+          logLine.style.color = '#fbbf24';
+          const strongTag = document.createElement('strong');
+          strongTag.textContent = `[${stage.toUpperCase()}] `;
+          logLine.appendChild(strongTag);
+          logLine.appendChild(document.createTextNode(msg));
+
+          progressBar.style.width = '100%';
+          wsBadge.textContent = stage === 'rejected' ? 'Rechazado (Calidad)' : 'Superado';
+          wsBadge.className = 'badge badge-warning';
+          window.showToast?.(msg, 'warning');
         } else if (stage === 'error') {
           logLine.style.color = '#f87171';
           const strongTag = document.createElement('strong');
@@ -243,7 +338,7 @@ function setupRetrainEvents(container) {
 
           wsBadge.textContent = 'Error';
           wsBadge.className = 'badge badge-negative';
-          window.showToast?.(`Fallo en reentrenamiento: ${msg}`, 'error');
+          window.showToast?.(`Fallo en entrenamiento: ${msg}`, 'error');
         } else {
           const stageSpan = document.createElement('span');
           stageSpan.style.color = '#94a3b8';
@@ -255,47 +350,54 @@ function setupRetrainEvents(container) {
         terminal.appendChild(logLine);
         terminal.scrollTop = terminal.scrollHeight;
       },
-      (err) => {
+      () => {
         wsBadge.textContent = 'Error WS';
         wsBadge.className = 'badge badge-negative';
       },
       () => {
-        if (wsBadge.textContent !== 'Completado' && wsBadge.textContent !== 'Error') {
+        if (wsBadge.textContent !== 'Completado' && wsBadge.textContent !== 'Error' && wsBadge.textContent !== 'Rechazado (Calidad)') {
           wsBadge.textContent = 'Canal Cerrado';
           wsBadge.className = 'badge badge-neutral';
         }
       }
     );
 
-    // Disparar endpoint de reentrenamiento
     try {
       const retrainResp = await apiService.triggerRetrain(currentUploadedDatasetId);
       if (retrainResp && retrainResp.new_model_version) {
         stateService.setSystemStatus(true, retrainResp.new_model_version, retrainResp.threshold);
         const metricsPane = document.getElementById('tab-metrics');
-        if (metricsPane) {
-          loadMetricsData(metricsPane);
-        }
+        if (metricsPane) loadMetricsData(metricsPane, true);
       }
+      loadTrainingStats(container);
     } catch (err) {
       const errLine = document.createElement('div');
       errLine.style.color = '#f87171';
       errLine.textContent = `[ERROR DE DISPARO] ${err.message}`;
       terminal.appendChild(errLine);
+      wsBadge.textContent = 'Error';
+      wsBadge.className = 'badge badge-negative';
+      window.showToast?.(`Error al entrenar: ${err.message}`, 'error');
     } finally {
       btnStartRetrain.disabled = false;
     }
   });
 }
 
-async function handleFileUpload(file, statusEl, onDatasetUploaded = null) {
+async function handleFileUpload(file, statusEl, container, onDatasetUploaded = null) {
+  if (!apiService.isAuthenticated()) {
+    window.showToast?.('Inicie sesión para cargar lotes CSV a la base de datos.', 'error');
+    window.openLoginModal?.();
+    return;
+  }
+
   if (!file || !file.name || !file.name.toLowerCase().endsWith('.csv')) {
     statusEl.innerHTML = `<div class="badge badge-negative">El archivo debe tener formato .csv</div>`;
     statusEl.classList.remove('hidden');
     return;
   }
 
-  statusEl.innerHTML = `<div style="color: var(--color-primary-600);"><span class="spinner"></span> Validando e ingiriendo archivo (${(file.size / (1024 * 1024)).toFixed(2)} MB)...</div>`;
+  statusEl.innerHTML = `<div style="color: var(--color-primary-600);"><span class="spinner"></span> Revisando fila por fila y comparando contra la Base de Datos (${(file.size / (1024 * 1024)).toFixed(2)} MB)...</div>`;
   statusEl.classList.remove('hidden');
 
   try {
@@ -303,18 +405,86 @@ async function handleFileUpload(file, statusEl, onDatasetUploaded = null) {
     if (onDatasetUploaded && res.dataset_id) {
       onDatasetUploaded(res.dataset_id);
     }
+
+    const totalRows = Number(res.total_rows ?? res.rows_ingested ?? 0);
+    const insertedRows = Number(res.inserted_rows ?? res.rows_ingested ?? 0);
+    const duplicateRows = Number(res.duplicate_rows ?? 0);
+    const invalidRows = Number(res.invalid_rows ?? 0);
+    const totalDbRows = Number(res.total_db_rows ?? 0);
+    const trainableDbRows = Number(res.trainable_db_rows ?? 0);
+    const sampleErrors = Array.isArray(res.sample_errors) ? res.sample_errors : [];
+
     statusEl.innerHTML = '';
-    const successBox = document.createElement('div');
-    successBox.style.cssText = 'background-color: var(--color-positive-bg); border: 1px solid var(--color-positive-border); color: var(--color-positive); padding: 0.75rem; border-radius: var(--radius-sm); display: flex; align-items: center; gap: 0.5rem;';
-    successBox.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
-    const textSpan = document.createElement('span');
-    const strongPrefix = document.createElement('strong');
-    strongPrefix.textContent = 'Lote Ingerido Exitosamente: ';
-    textSpan.appendChild(strongPrefix);
-    textSpan.appendChild(document.createTextNode(`Se validaron ${res.rows_ingested || 'todas las'} filas censales en Supabase (Dataset ID: #${res.dataset_id || 1}).`));
-    successBox.appendChild(textSpan);
-    statusEl.appendChild(successBox);
-    window.showToast?.('Dataset validado e ingresado a training_datasets', 'success');
+    const report = document.createElement('div');
+    report.className = 'ingestion-report';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'ingestion-report-title';
+    titleEl.textContent = `Resultado de Carga en Base de Datos — ${res.filename || file.name} (Lote #${res.dataset_id || 1})`;
+    report.appendChild(titleEl);
+
+    const summaryEl = document.createElement('div');
+    summaryEl.className = 'ingestion-report-summary';
+    summaryEl.textContent = res.message || `Se enviaron ${totalRows} filas: ${insertedRows} cargadas, ${duplicateRows} duplicadas, ${invalidRows} inválidas.`;
+    report.appendChild(summaryEl);
+
+    const kpiGrid = document.createElement('div');
+    kpiGrid.className = 'ingestion-kpi-grid';
+
+    const pills = [
+      { cls: '', num: totalRows, txt: 'Enviadas' },
+      { cls: 'inserted', num: insertedRows, txt: 'Cargadas (Nuevas)' },
+      { cls: 'duplicate', num: duplicateRows, txt: 'Duplicadas' },
+      { cls: 'invalid', num: invalidRows, txt: 'Inválidas' },
+    ];
+    pills.forEach(({ cls, num, txt }) => {
+      const pill = document.createElement('div');
+      pill.className = `ingestion-kpi-pill ${cls}`.trim();
+      const nEl = document.createElement('span');
+      nEl.className = 'ingestion-kpi-num';
+      nEl.textContent = num.toLocaleString();
+      const tEl = document.createElement('span');
+      tEl.className = 'ingestion-kpi-txt';
+      tEl.textContent = txt;
+      pill.appendChild(nEl);
+      pill.appendChild(tEl);
+      kpiGrid.appendChild(pill);
+    });
+    report.appendChild(kpiGrid);
+
+    const dbSummary = document.createElement('div');
+    dbSummary.style.fontSize = '0.8125rem';
+    dbSummary.style.color = 'var(--color-primary-700)';
+    dbSummary.textContent = `Estado actual de la BD: ${totalDbRows.toLocaleString()} filas totales en predictions (${trainableDbRows.toLocaleString()} con resultado REAL listas para entrenamiento).`;
+    report.appendChild(dbSummary);
+
+    if (sampleErrors.length > 0) {
+      const details = document.createElement('details');
+      details.className = 'ingestion-errors-details';
+      const summary = document.createElement('summary');
+      summary.textContent = `Ver detalle de filas inválidas (primeras ${sampleErrors.length} de ${invalidRows})`;
+      details.appendChild(summary);
+      const ul = document.createElement('ul');
+      sampleErrors.forEach((errTxt) => {
+        const li = document.createElement('li');
+        li.textContent = errTxt;
+        ul.appendChild(li);
+      });
+      details.appendChild(ul);
+      report.appendChild(details);
+    }
+
+    statusEl.appendChild(report);
+
+    // Actualizar contadores BD e historial
+    await loadTrainingStats(container);
+    const histPane = document.getElementById('tab-history');
+    if (histPane) loadHistory(histPane, 15, 0, true);
+
+    window.showToast?.(
+      `Carga procesada: ${insertedRows} nuevas, ${duplicateRows} duplicadas, ${invalidRows} inválidas.`,
+      insertedRows > 0 ? 'success' : 'warning'
+    );
   } catch (err) {
     statusEl.innerHTML = '';
     const errBox = document.createElement('div');

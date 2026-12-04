@@ -89,7 +89,7 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     assert.ok(globalThis.document.getElementById('btn-next-page') !== null);
   });
 
-  it('5. renderRetrainCenter debe renderizar el uploader drag & drop, consola WS y botón de acción', () => {
+  it('5. renderRetrainCenter debe renderizar el uploader drag & drop, estadísticas BD, consola WS y botón de acción', () => {
     const root = new MockElement('section', 'tab-retrain');
     globalThis.document._registerElement(root);
 
@@ -101,6 +101,8 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     assert.ok(globalThis.document.getElementById('ws-terminal') !== null);
     assert.ok(globalThis.document.getElementById('retrain-progress-bar') !== null);
     assert.ok(globalThis.document.getElementById('ws-status-badge') !== null);
+    assert.ok(globalThis.document.getElementById('stat-trainable-records') !== null);
+    assert.ok(globalThis.document.getElementById('stat-human-validated') !== null);
   });
 
   it('6. loadMetricsData debe mostrar 0.0% en métricas legítimas de valor cero (Qodo Finding 2)', async () => {

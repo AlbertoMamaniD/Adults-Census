@@ -1,4 +1,3 @@
-import asyncio
 import contextlib
 from datetime import datetime, timezone
 import json
@@ -28,16 +27,14 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sqlalchemy import text
 from app.config import settings
 from app.database.connection import SessionLocal
-from app.database.models import ModelRun, TrainingDataset
+from app.database.models import ModelRun, Prediction, TrainingDataset
+from app.services.dataset_ingestion_service import normalize_column_name
 from app.services.ml_service import ml_service
 from app.services.websocket_manager import ws_manager
 
 logger = logging.getLogger("retrain_service")
 
-
-def normalize_column_name(col: str) -> str:
-    """Normaliza nombres de columnas censales admitiendo guiones y puntos (Finding 2)."""
-    return col.strip().lower().replace("-", "_").replace(".", "_")
+THRESHOLD_GRID = np.linspace(0.05, 0.95, 181)
 
 
 async def emit_progress(stage: str, progress: int, message: str, payload: Optional[Dict[str, Any]] = None):
@@ -89,10 +86,72 @@ def cross_process_publish_lock(artifacts_dir: Path):
             pass
 
 
+def _load_validated_training_dataframe_from_db():
+    """
+    Carga EXCLUSIVAMENTE desde la base de datos los registros con resultado REAL confirmado
+    (actual_class IS NOT NULL).
+    Incluye:
+      - Registros cargados desde CSV (source = 'csv_upload', actual_class poblado, predicted_class = NULL).
+      - Predicciones de IA que un humano validó a mano (source = 'prediction', actual_class poblado).
+    Excluye estrictamente:
+      - Predicciones generadas por la IA sin validación humana (actual_class IS NULL).
+    """
+    with SessionLocal() as db_session:
+        rows = (
+            db_session.query(Prediction.input_data, Prediction.actual_class, Prediction.source)
+            .filter(Prediction.actual_class.isnot(None))
+            .all()
+        )
+
+    if not rows:
+        raise ValueError(
+            "No existen registros con resultado REAL validado en la base de datos. "
+            "Cargue un archivo CSV desde la interfaz o valide manualmente predicciones en el Historial antes de entrenar."
+        )
+
+    feature_rows = []
+    targets = []
+    csv_rows_used = 0
+    human_validated_rows_used = 0
+
+    for input_data, actual_class, source in rows:
+        if not isinstance(input_data, dict):
+            continue
+        cleaned_label = str(actual_class).strip().rstrip(".")
+        if cleaned_label not in (">50K", "<=50K"):
+            continue
+        feature_rows.append(input_data)
+        targets.append(cleaned_label)
+        if source == "csv_upload":
+            csv_rows_used += 1
+        else:
+            human_validated_rows_used += 1
+
+    if len(feature_rows) < 10:
+        raise ValueError(
+            f"La base de datos contiene solo {len(feature_rows)} registros con resultado REAL validado. "
+            "Se requieren al menos 10 registros validados (y mínimo 5 por cada clase '>50K' y '<=50K') para entrenar."
+        )
+
+    df = pd.DataFrame(feature_rows)
+    df.columns = [normalize_column_name(c) for c in df.columns]
+    target_series = pd.Series(targets, name="income")
+
+    counts = target_series.value_counts()
+    if counts.get(">50K", 0) < 5 or counts.get("<=50K", 0) < 5:
+        raise ValueError(
+            f"Distribución insuficiente en la base de datos: '>50K'={int(counts.get('>50K', 0))}, "
+            f"'<=50K'={int(counts.get('<=50K', 0))}. Cada clase requiere al menos 5 registros validados para división estratificada."
+        )
+
+    return df, target_series, len(feature_rows), csv_rows_used, human_validated_rows_used
+
+
 def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[int] = None) -> Dict[str, Any]:
     """
-    Ejecuta el pipeline de reentrenamiento CRISP-ML(Q) de forma síncrona en un hilo de trabajo aislado.
-    Implementa control de concurrencia, límites de cardinalidad, compuerta de calidad y publicación atómica (Qodo Findings 1, 3, 5, 6).
+    Ejecuta el pipeline de reentrenamiento CRISP-ML(Q) leyendo EXCLUSIVAMENTE desde la base de datos
+    (tabla `predictions` donde `actual_class IS NOT NULL`, sin depender de archivos CSV en disco).
+    Implementa control de concurrencia, límites de cardinalidad, compuerta de calidad y publicación atómica.
     """
     acquired = _retrain_pipeline_lock.acquire(blocking=False)
     if not acquired:
@@ -100,42 +159,17 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
 
     training_started_at = datetime.now(timezone.utc)
     try:
-        if csv_path is None or not csv_path.exists():
-            csv_path = settings.DATA_DIR / "adult.csv"
-            if not csv_path.exists():
-                raise FileNotFoundError(f"Archivo de dataset no encontrado en {csv_path}")
+        # 1. Ingesta exclusivamente desde la Base de Datos (solo filas con resultado REAL validado)
+        logger.info("Consultando registros con resultado REAL validado desde la base de datos (sin archivos CSV)...")
+        X, target_series, training_rows_used, csv_rows_used, human_validated_rows_used = _load_validated_training_dataframe_from_db()
+        logger.info(
+            f"Dataset cargado desde BD: {training_rows_used} filas entrenables "
+            f"({csv_rows_used} de carga CSV + {human_validated_rows_used} predicciones validadas manualmente)."
+        )
 
-        # 1. Ingesta y Limpieza
-        logger.info(f"Leyendo dataset desde {csv_path}...")
-        df = pd.read_csv(csv_path)
-        df.columns = [normalize_column_name(c) for c in df.columns]
+        y = (target_series == ">50K").astype(int)
 
-        # Target column
-        target_col = None
-        for candidate in ["income", "class", "target"]:
-            if candidate in df.columns:
-                target_col = candidate
-                break
-        if not target_col:
-            raise ValueError("Columna objetivo ('income') no encontrada en el dataset de entrenamiento.")
-
-        # Mapeo binario y validación estricta de clases (Qodo Finding 5)
-        df[target_col] = df[target_col].astype(str).str.strip().str.rstrip(".")
-        classes_present = set(df[target_col].unique())
-        unexpected_classes = classes_present - {">50K", "<=50K"}
-        if unexpected_classes or classes_present != {">50K", "<=50K"}:
-            raise ValueError(
-                f"El dataset contiene etiquetas no permitidas o incompletas en '{target_col}': {sorted(list(classes_present))}. "
-                "Solo se permiten exclusivamente las clases '>50K' y '<=50K'."
-            )
-        counts = df[target_col].value_counts()
-        if counts.get(">50K", 0) < 5 or counts.get("<=50K", 0) < 5:
-            raise ValueError("Cada clase en el dataset debe contener al menos 5 ejemplos representativos para validación estratificada.")
-
-        y = (df[target_col] == ">50K").astype(int)
-        X = df.drop(columns=[target_col])
-
-        # Filtrar columnas no predictivas si existen (fnlwgt, education redundante con education_num)
+        # Filtrar columnas no predictivas si existieran
         for col_to_drop in ["fnlwgt", "education"]:
             if col_to_drop in X.columns:
                 X = X.drop(columns=[col_to_drop])
@@ -143,22 +177,26 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
         numeric_cols = ["age", "education_num", "capital_gain", "capital_loss", "hours_per_week"]
         categorical_cols = ["workclass", "marital_status", "occupation", "relationship", "race", "sex", "native_country"]
 
-        # Validar y acotar cardinalidad categórica para proteger la memoria de OneHotEncoder (Qodo Finding 1)
-        for col in categorical_cols:
-            if col in X.columns:
-                cardinality = X[col].nunique()
-                if cardinality > MAX_CATEGORICAL_CARDINALITY:
-                    raise ValueError(
-                        f"La columna categórica '{col}' supera la cardinalidad máxima permitida ({MAX_CATEGORICAL_CARDINALITY}). "
-                        f"Detectados: {cardinality}."
-                    )
-                X[col] = X[col].astype(str).str.strip().replace("?", "Unknown")
-
+        # Asegurar columnas requeridas y normalización
         for col in numeric_cols:
-            if col in X.columns:
-                X[col] = pd.to_numeric(X[col], errors="coerce").fillna(0)
+            if col not in X.columns:
+                X[col] = 0.0
+            X[col] = pd.to_numeric(X[col], errors="coerce").fillna(0.0)
 
-        # 2. División estratificada
+        for col in categorical_cols:
+            if col not in X.columns:
+                X[col] = "Unknown"
+            X[col] = X[col].astype(str).str.strip().replace({"?": "Unknown", "": "Unknown"})
+            cardinality = X[col].nunique()
+            if cardinality > MAX_CATEGORICAL_CARDINALITY:
+                raise ValueError(
+                    f"La columna categórica '{col}' supera la cardinalidad máxima permitida ({MAX_CATEGORICAL_CARDINALITY}). "
+                    f"Detectados: {cardinality}."
+                )
+
+        X = X[numeric_cols + categorical_cols]
+
+        # 2. División estratificada 80/20
         X_train, X_test, y_train, y_test = train_test_split(
             X, y, test_size=0.20, random_state=42, stratify=y
         )
@@ -166,46 +204,61 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
         # 3. Preprocesamiento y Modelo
         preprocessor = ColumnTransformer(
             transformers=[
-                ("num", StandardScaler(), [c for c in numeric_cols if c in X.columns]),
-                ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), [c for c in categorical_cols if c in X.columns]),
+                ("num", StandardScaler(), numeric_cols),
+                ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), categorical_cols),
             ]
         )
 
         model_pipeline = Pipeline(
             steps=[
                 ("preprocessor", preprocessor),
-                ("classifier", HistGradientBoostingClassifier(random_state=42, max_iter=150, learning_rate=0.1)),
+                (
+                    "classifier",
+                    HistGradientBoostingClassifier(
+                        random_state=42,
+                        max_iter=200,
+                        learning_rate=0.1,
+                        max_depth=10,
+                        l2_regularization=1.5,
+                    ),
+                ),
             ]
         )
 
         model_pipeline.fit(X_train, y_train)
 
-        # 4. Evaluación y Calibración de Umbral
+        # 4. Evaluación y Calibración de Umbral sobre THRESHOLD_GRID (181 cortes)
         y_proba = model_pipeline.predict_proba(X_test)[:, 1]
-        
-        # Búsqueda de umbral robusto mediano que satisfaga Precision >= 0.75 y Recall >= 0.60
+
         feasible_thresholds = []
         best_threshold = 0.77
         min_cost = float("inf")
-        
-        for t in np.linspace(0.40, 0.85, 46):
+        min_cost_thresholds = []
+
+        for t in THRESHOLD_GRID:
             y_pred = (y_proba >= t).astype(int)
             p = precision_score(y_test, y_pred, zero_division=0)
             r = recall_score(y_test, y_pred, zero_division=0)
-            tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
+            tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
             cost = 3.0 * fp + 1.0 * fn
             if p >= 0.75 and r >= 0.60:
-                feasible_thresholds.append(round(t, 2))
+                t_rounded = round(float(t), 4)
+                feasible_thresholds.append(t_rounded)
                 if cost < min_cost:
                     min_cost = cost
-                    best_threshold = round(t, 2)
+                    min_cost_thresholds = [t_rounded]
+                elif cost == min_cost:
+                    min_cost_thresholds.append(t_rounded)
 
-        # Seleccionar estrictamente el umbral óptimo que minimiza el costo asimétrico C = 3*FP + 1*FN (Qodo Finding 6)
+        if min_cost_thresholds:
+            # Ante empate en costo mínimo, seleccionar la mediana para máxima estabilidad
+            best_threshold = round(float(np.median(min_cost_thresholds)), 4)
+
         robust_threshold = float(best_threshold)
 
         # Métricas finales en test con umbral calibrado
         y_final = (y_proba >= robust_threshold).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y_test, y_final).ravel()
+        tn, fp, fn, tp = confusion_matrix(y_test, y_final, labels=[0, 1]).ravel()
         mcc_val = float(matthews_corrcoef(y_test, y_final))
         prec_val = float(precision_score(y_test, y_final, zero_division=0))
         rec_val = float(recall_score(y_test, y_final, zero_division=0))
@@ -236,10 +289,12 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                 "tp": int(tp),
             },
             "expected_cost": float(3.0 * fp + 1.0 * fn),
+            "training_rows_used": training_rows_used,
+            "csv_rows_used": csv_rows_used,
+            "human_validated_rows_used": human_validated_rows_used,
         }
 
         # Control de calidad CRISP-ML(Q) obligatorio (Qodo Finding 3):
-        # Exigir que existan umbrales factibles y que el MCC >= 0.50 y ROC-AUC >= 0.85
         quality_passed = bool(feasible_thresholds and mcc_val >= 0.50 and roc_val >= 0.85)
 
         if not quality_passed:
@@ -255,7 +310,14 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                         model_name="HistGradientBoostingClassifier",
                         threshold=robust_threshold,
                         metrics=metrics_payload,
-                        parameters={"max_iter": 150, "learning_rate": 0.1, "random_state": 42},
+                        parameters={
+                            "max_iter": 200,
+                            "learning_rate": 0.1,
+                            "max_depth": 10,
+                            "l2_regularization": 1.5,
+                            "random_state": 42,
+                            "training_source": "database_actual_class_only",
+                        },
                         is_active=False,
                     )
                     db_session.add(rejected_run)
@@ -270,14 +332,17 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
             return {
                 "status": "rejected",
                 "message": (
-                    f"Reentrenamiento completado pero el modelo candidato '{new_version}' fue RECHAZADO por no superar "
-                    f"las metas de calidad mínimas (MCC={mcc_val:.4f} < 0.50 o sin umbral factible). "
-                    f"El modelo de producción activo ({ml_service.model_version}) se mantiene sin cambios."
+                    f"Reentrenamiento con {training_rows_used} registros reales de BD completado, pero el candidato '{new_version}' "
+                    f"fue RECHAZADO por no superar las metas mínimas CRISP-ML(Q) (MCC={mcc_val:.4f}, ROC-AUC={roc_val:.4f}). "
+                    f"Se mantiene activo el modelo ({ml_service.model_version})."
                 ),
                 "new_model_version": ml_service.model_version,
                 "candidate_version": new_version,
                 "threshold": ml_service.threshold,
                 "metrics": metrics_payload,
+                "training_rows_used": training_rows_used,
+                "csv_rows_used": csv_rows_used,
+                "human_validated_rows_used": human_validated_rows_used,
             }
 
         # 5. Serialización en staging si superó las metas de calidad
@@ -290,10 +355,17 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
             "threshold": robust_threshold,
             "positive_label": ">50K",
             "negative_label": "<=50K",
-            "numeric_columns": [c for c in numeric_cols if c in X.columns],
-            "categorical_columns": [c for c in categorical_cols if c in X.columns],
+            "numeric_columns": numeric_cols,
+            "categorical_columns": categorical_cols,
             "metrics": metrics_payload,
-            "parameters": {"max_iter": 150, "learning_rate": 0.1, "random_state": 42},
+            "parameters": {
+                "max_iter": 200,
+                "learning_rate": 0.1,
+                "max_depth": 10,
+                "l2_regularization": 1.5,
+                "random_state": 42,
+                "training_source": "database_actual_class_only",
+            },
             "sklearn_version": "1.9.1",
             "random_state": 42,
             "cost_fp": 3.0,
@@ -303,9 +375,7 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
         with open(versioned_meta_path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2)
 
-        # 6 y 7. Publicación atómica coordinada con protección ante fallos y bloqueo entre procesos (Qodo Finding 1 y 2)
-        # Se asegura que ante cualquier fallo antes o durante el commit en base de datos,
-        # los archivos previos sean íntegramente restaurados y el modelo previo explícitamente recargado en memoria.
+        # 6 y 7. Publicación atómica coordinada con protección ante fallos y bloqueo entre procesos
         with cross_process_publish_lock(artifacts_dir):
             active_manifest = {
                 "model_version": new_version,
@@ -320,20 +390,21 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
 
             active_version_path = artifacts_dir / "active_version.json"
 
-            # 1. Preservar manifiesto y artefactos de compatibilidad previos en memoria antes de cualquier reemplazo (Qodo Finding 1)
             old_manifest_bytes: Optional[bytes] = active_version_path.read_bytes() if active_version_path.exists() else None
             old_model_latest_bytes: Optional[bytes] = latest_model_path.read_bytes() if latest_model_path.exists() else None
             old_meta_latest_bytes: Optional[bytes] = latest_meta_path.read_bytes() if latest_meta_path.exists() else None
 
-            # Obtener la versión actualmente activa para poder restaurarla de manera determinista ante fallos
             with SessionLocal() as check_session:
                 prev_run = check_session.query(ModelRun).filter(ModelRun.is_active == True).order_by(ModelRun.id.desc()).first()
                 previous_active_version = prev_run.model_version if prev_run else ml_service.model_version
 
-                # Protocolo de promoción: verificar únicamente contra modelos activados exitosamente (Qodo Finding 1)
                 latest_active_run = check_session.query(ModelRun).filter(ModelRun.is_active == True).order_by(ModelRun.id.desc()).first()
                 if latest_active_run and latest_active_run.created_at:
-                    created_at_utc = latest_active_run.created_at.replace(tzinfo=timezone.utc) if latest_active_run.created_at.tzinfo is None else latest_active_run.created_at
+                    created_at_utc = (
+                        latest_active_run.created_at.replace(tzinfo=timezone.utc)
+                        if latest_active_run.created_at.tzinfo is None
+                        else latest_active_run.created_at
+                    )
                     if created_at_utc > training_started_at:
                         logger.warning(
                             f"Existe una versión activa más reciente ({latest_active_run.model_version}) "
@@ -347,12 +418,14 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                             "new_model_version": latest_active_run.model_version,
                             "threshold": latest_active_run.threshold,
                             "metrics": latest_active_run.metrics or metrics_payload,
+                            "training_rows_used": training_rows_used,
+                            "csv_rows_used": csv_rows_used,
+                            "human_validated_rows_used": human_validated_rows_used,
                         }
 
             db_committed = False
             prior_dataset_status: Optional[str] = None
             try:
-                # 2. Registrar y confirmar primero en Base de Datos de manera transaccional (Qodo Finding 1 y 2)
                 with SessionLocal() as db_session:
                     if db_session.bind.dialect.name == "postgresql":
                         db_session.execute(text("SELECT pg_advisory_xact_lock(742198)"))
@@ -370,18 +443,16 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                     if dataset_id is not None:
                         dataset_record = db_session.query(TrainingDataset).filter(TrainingDataset.id == dataset_id).first()
                         if dataset_record:
-                            prior_dataset_status = dataset_record.status  # Capturar estado previo del lote (Qodo Finding 2)
+                            prior_dataset_status = dataset_record.status
                             dataset_record.status = "processed"
                     db_session.commit()
                     db_committed = True
                     logger.info(f"Nuevo modelo registrado y activado exitosamente en base de datos: {new_version}")
 
-                # 3. Solo tras el commit exitoso en base de datos, reemplazar manifiesto y artefactos en disco
                 os.replace(tmp_manifest_path, active_version_path)
                 shutil.copyfile(versioned_model_path, latest_model_path)
                 shutil.copyfile(versioned_meta_path, latest_meta_path)
 
-                # 4. Recargar el modelo en memoria con la versión recién confirmada
                 ml_service.load_active_model(target_version=new_version, raise_on_missing=True)
 
             except Exception as pub_err:
@@ -392,7 +463,6 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                     except Exception:
                         pass
 
-                # Purgar archivos de artefactos candidatos no confirmados para no dejar basura en disco
                 for cand_file in [versioned_model_path, versioned_meta_path]:
                     if cand_file.exists():
                         try:
@@ -400,7 +470,6 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                         except Exception:
                             pass
 
-                # Si falló la publicación en disco después de haber hecho commit en DB, compensar en base de datos
                 compensation_failed = False
                 if db_committed:
                     try:
@@ -408,26 +477,21 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                             comp_session.query(ModelRun).filter(ModelRun.model_version == new_version).update({"is_active": False})
                             if previous_active_version:
                                 comp_session.query(ModelRun).filter(ModelRun.model_version == previous_active_version).update({"is_active": True})
-                            # Restaurar el estado previo del dataset si fue procesado (Qodo Finding 2)
                             if dataset_id is not None and prior_dataset_status is not None:
                                 comp_ds = comp_session.query(TrainingDataset).filter(TrainingDataset.id == dataset_id).first()
                                 if comp_ds:
                                     comp_ds.status = prior_dataset_status
                             comp_session.commit()
-                            logger.info(f"Compensación ejecutada: versión {new_version} desactivada, restaurada {previous_active_version} y dataset #{dataset_id} restaurado a '{prior_dataset_status}'")
                     except Exception as comp_err:
                         compensation_failed = True
                         logger.critical(f"Fallo crítico en compensación de base de datos tras error de publicación: {comp_err}")
 
-                # Tratar compensación fallida como estado no resuelto: no fingir rollback exitoso (Qodo Finding 3)
                 if compensation_failed:
                     ml_service.is_fallback = True
                     raise RuntimeError(
-                        f"Fallo crítico irresoluble: falló la compensación en base de datos para la versión {new_version}. "
-                        "Servicio puesto en modo degradado para evitar división de estado entre inferencia y base de datos."
+                        f"Fallo crítico irresoluble: falló la compensación en base de datos para la versión {new_version}."
                     )
 
-                # Restaurar manifiesto y artefactos de compatibilidad previos a su estado exacto (Qodo Finding 4)
                 if old_manifest_bytes is not None:
                     active_version_path.write_bytes(old_manifest_bytes)
                 elif active_version_path.exists():
@@ -452,7 +516,6 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                     except Exception:
                         pass
 
-                # Recargar explícitamente la versión previamente activa solo tras completar la restauración íntegra de archivos
                 ml_service.load_active_model(target_version=previous_active_version)
                 raise RuntimeError(f"Fallo al publicar y registrar modelo en producción: {pub_err}")
 
@@ -461,6 +524,9 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
             "new_model_version": new_version,
             "threshold": robust_threshold,
             "metrics": metrics_payload,
+            "training_rows_used": training_rows_used,
+            "csv_rows_used": csv_rows_used,
+            "human_validated_rows_used": human_validated_rows_used,
         }
     finally:
         _retrain_pipeline_lock.release()

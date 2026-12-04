@@ -6,6 +6,7 @@
 import { apiService } from '../services/apiService.js';
 import { stateService } from '../services/stateService.js';
 import { loadHistory } from './historyTable.js';
+import { loadTrainingStats } from './retrainCenter.js';
 
 export function renderPredictor(containerId) {
   const container = document.getElementById(containerId);
@@ -188,13 +189,13 @@ export function renderPredictor(containerId) {
 
             <div class="form-group">
               <label for="capital_gain" class="form-label">Ganancias de Capital / Dividendos <span>(USD)</span></label>
-              <input type="number" id="capital_gain" name="capital_gain" class="form-control" min="0" value="2174" step="100" required />
+              <input type="number" id="capital_gain" name="capital_gain" class="form-control" min="0" value="2174" step="any" required />
               <span class="form-hint">Rendimientos anuales por acciones, inmuebles o inversiones.</span>
             </div>
 
             <div class="form-group">
               <label for="capital_loss" class="form-label">Obligaciones o Pérdidas Financieras <span>(USD)</span></label>
-              <input type="number" id="capital_loss" name="capital_loss" class="form-control" min="0" value="0" step="100" required />
+              <input type="number" id="capital_loss" name="capital_loss" class="form-control" min="0" value="0" step="any" required />
               <span class="form-hint">Pérdidas de capital o pasivos anuales declarados.</span>
             </div>
           </div>
@@ -264,6 +265,21 @@ export function renderPredictor(containerId) {
                 <strong style="color: var(--color-primary-900); font-size: 0.875rem;">Recomendación para el Oficial de Negocios:</strong>
               </div>
               <span id="recommendation-text" style="line-height: 1.5; color: var(--color-primary-800);">--</span>
+            </div>
+
+            <!-- Validación Humana del Resultado REAL -->
+            <div id="predict-validation-box" class="predict-validation-box hidden">
+              <div class="predict-validation-header">
+                <span>Validación Humana (Resultado REAL)</span>
+                <span class="badge badge-warning" id="predict-actual-badge">Pendiente</span>
+              </div>
+              <p class="predict-validation-hint">
+                Registre el resultado real confirmado para incluir esta predicción en futuros reentrenamientos desde la BD (sin validación humana, la fila queda excluida).
+              </p>
+              <div class="actual-class-actions">
+                <button type="button" id="btn-confirm-real-pos" class="btn-validate pos">Confirmar REAL: &gt;50K</button>
+                <button type="button" id="btn-confirm-real-neg" class="btn-validate neg">Confirmar REAL: &lt;=50K</button>
+              </div>
             </div>
 
             <!-- Trazabilidad Bancaria -->
@@ -346,6 +362,45 @@ function setupPredictorEvents(container) {
     }
   });
 
+  // Botones de validación humana directa en el dictamen
+  let lastPredictionId = null;
+  const btnConfirmPos = container.querySelector('#btn-confirm-real-pos');
+  const btnConfirmNeg = container.querySelector('#btn-confirm-real-neg');
+  const actualBadge = container.querySelector('#predict-actual-badge');
+
+  async function handleConfirmReal(actualVal) {
+    if (!lastPredictionId) return;
+    if (!apiService.isAuthenticated()) {
+      window.showToast?.('Inicie sesión como analista para registrar el resultado REAL.', 'error');
+      window.openLoginModal?.();
+      return;
+    }
+    if (btnConfirmPos) btnConfirmPos.disabled = true;
+    if (btnConfirmNeg) btnConfirmNeg.disabled = true;
+    try {
+      await apiService.updateActualClass(lastPredictionId, actualVal);
+      if (actualBadge) {
+        actualBadge.textContent = `REAL: ${actualVal}`;
+        actualBadge.className = `badge ${actualVal === '>50K' ? 'badge-positive' : 'badge-negative'}`;
+      }
+      btnConfirmPos?.classList.toggle('selected', actualVal === '>50K');
+      btnConfirmNeg?.classList.toggle('selected', actualVal === '<=50K');
+      window.showToast?.(`Resultado REAL "${actualVal}" guardado en registro #${lastPredictionId}.`, 'success');
+      const histContainer = document.getElementById('tab-history');
+      if (histContainer) loadHistory(histContainer, 15, 0, true, true);
+      const retrainContainer = document.getElementById('tab-retrain');
+      if (retrainContainer) loadTrainingStats(retrainContainer);
+    } catch (err) {
+      window.showToast?.(`Error al guardar resultado real: ${err.message}`, 'error');
+    } finally {
+      if (btnConfirmPos) btnConfirmPos.disabled = false;
+      if (btnConfirmNeg) btnConfirmNeg.disabled = false;
+    }
+  }
+
+  btnConfirmPos?.addEventListener('click', () => handleConfirmReal('>50K'));
+  btnConfirmNeg?.addEventListener('click', () => handleConfirmReal('<=50K'));
+
   // Envío del formulario
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -376,15 +431,20 @@ function setupPredictorEvents(container) {
 
     try {
       const resp = await apiService.predict(payload);
+      lastPredictionId = resp.prediction_id || null;
       displayPredictionResult(resp, container);
       
       // Actualizar estado reactivo del sistema en vivo
       stateService.setSystemStatus(true, resp.model_version, resp.threshold_applied);
       
-      // Actualizar silenciosamente el historial en segundo plano para que al cambiar de pestaña ya esté disponible
+      // Actualizar silenciosamente el historial y estadísticas BD
       const histContainer = document.getElementById('tab-history');
       if (histContainer) {
-        loadHistory(histContainer, 15, 0, true);
+        loadHistory(histContainer, 15, 0, true, true);
+      }
+      const retrainContainer = document.getElementById('tab-retrain');
+      if (retrainContainer) {
+        loadTrainingStats(retrainContainer);
       }
       
       window.showToast?.(`Dictamen emitido: ${resp.predicted_class}`, 'success');
@@ -410,9 +470,27 @@ function displayPredictionResult(res, container) {
   const recommendation = container.querySelector('#recommendation-text');
   const latency = container.querySelector('#latency-text');
   const version = container.querySelector('#result-model-version');
+  const validationBox = container.querySelector('#predict-validation-box');
+  const actualBadge = container.querySelector('#predict-actual-badge');
+  const btnConfirmPos = container.querySelector('#btn-confirm-real-pos');
+  const btnConfirmNeg = container.querySelector('#btn-confirm-real-neg');
 
   resultEmpty.classList.add('hidden');
   resultContent.classList.remove('hidden');
+
+  if (validationBox) {
+    if (res.prediction_id) {
+      validationBox.classList.remove('hidden');
+      if (actualBadge) {
+        actualBadge.textContent = `Pendiente (#${res.prediction_id})`;
+        actualBadge.className = 'badge badge-warning';
+      }
+      btnConfirmPos?.classList.remove('selected');
+      btnConfirmNeg?.classList.remove('selected');
+    } else {
+      validationBox.classList.add('hidden');
+    }
+  }
 
   const isSolvent = res.predicted_class === '>50K';
   const probPct = (res.probability * 100).toFixed(1);

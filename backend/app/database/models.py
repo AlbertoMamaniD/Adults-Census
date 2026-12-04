@@ -49,11 +49,39 @@ class Prediction(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False, index=True)
-    model_version = Column(String(40), ForeignKey("model_runs.model_version", onupdate="CASCADE", ondelete="RESTRICT"), nullable=False, index=True)
+    model_version = Column(
+        String(40),
+        ForeignKey("model_runs.model_version", onupdate="CASCADE", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     input_data = Column(JsonType, nullable=False)
-    predicted_class = Column(String(10), nullable=False)
-    probability = Column(Float, nullable=False)
-    latency_ms = Column(Float, nullable=False)
+    # Resultado generado por la IA (NULL cuando el registro ingresa por carga CSV)
+    predicted_class = Column(String(10), nullable=True)
+    # Resultado REAL (ingresado desde CSV o validado manualmente por humano). Unica fuente para reentrenar.
+    actual_class = Column(String(10), nullable=True)
+    probability = Column(Float, nullable=True)
+    latency_ms = Column(Float, nullable=True)
+    # Origen del registro: 'prediction' (inferencia IA) o 'csv_upload' (carga masiva desde IU)
+    source = Column(String(20), nullable=False, default="prediction", index=True)
+    # Hash SHA-256 canonico de las 12 features normalizadas + actual_class para deduplicacion O(1)
+    row_hash = Column(String(64), nullable=True, index=True)
+
+    __table_args__ = (
+        Index(
+            "uq_predictions_csv_row_hash",
+            "row_hash",
+            unique=True,
+            postgresql_where=text("source = 'csv_upload' AND row_hash IS NOT NULL"),
+            sqlite_where=text("source = 'csv_upload' AND row_hash IS NOT NULL"),
+        ),
+        Index(
+            "idx_predictions_actual_class_not_null",
+            "id",
+            postgresql_where=text("actual_class IS NOT NULL"),
+            sqlite_where=text("actual_class IS NOT NULL"),
+        ),
+    )
 
 
 class TrainingDataset(Base):
@@ -62,7 +90,11 @@ class TrainingDataset(Base):
     id = Column(Integer, primary_key=True, index=True)
     filename = Column(String(255), nullable=False)
     uploaded_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
-    row_count = Column(Integer, nullable=False)
+    row_count = Column(Integer, nullable=False, default=0)
+    total_rows = Column(Integer, nullable=False, default=0)
+    inserted_rows = Column(Integer, nullable=False, default=0)
+    duplicate_rows = Column(Integer, nullable=False, default=0)
+    invalid_rows = Column(Integer, nullable=False, default=0)
     file_size_bytes = Column(BigInteger, nullable=True)
-    status = Column(String(50), default="uploaded", nullable=False)
+    status = Column(String(50), default="processed", nullable=False)
     notes = Column(Text, nullable=True)

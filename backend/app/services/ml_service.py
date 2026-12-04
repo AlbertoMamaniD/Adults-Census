@@ -263,14 +263,17 @@ class MLService:
                 db.rollback()
                 logger.warning(f"Aviso en verificación/auto-recuperación de ModelRun: {auto_rec_err}")
 
-            # 2. Persistir predicción
+            # 2. Persistir predicción (IA genera predicted_class; actual_class nace NULL hasta validación humana)
             try:
                 db_record = Prediction(
                     model_version=snapshot.model_version,
                     input_data=data_dict,
                     predicted_class=predicted_class,
+                    actual_class=None,
                     probability=round(probability, 4),
                     latency_ms=latency_ms,
+                    source="prediction",
+                    row_hash=None,
                 )
                 db.add(db_record)
                 db.commit()

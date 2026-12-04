@@ -381,3 +381,265 @@
   border: 1px solid var(--color-primary-800);
   margin-top: 1rem;
 }
+
+/* ==========================================================================
+   EVALUACIÓN FINAL: ESTADÍSTICAS BD, REPORTE DE CARGA Y VALIDACIÓN HUMANA
+   ========================================================================== */
+.db-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 0.875rem;
+  margin-bottom: 1.5rem;
+}
+
+.db-stat-card {
+  background-color: var(--color-primary-50);
+  border: 1px solid var(--color-primary-200);
+  border-radius: var(--radius-md);
+  padding: 0.9rem 1rem;
+}
+
+.db-stat-card.highlight {
+  background-color: var(--color-positive-bg);
+  border-color: var(--color-positive-border);
+}
+
+.db-stat-label {
+  font-size: var(--font-size-micro);
+  font-weight: var(--font-weight-bold);
+  color: var(--color-primary-600);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  display: block;
+}
+
+.db-stat-value {
+  font-size: 1.5rem;
+  font-weight: 800;
+  color: var(--color-primary-900);
+  margin: 0.25rem 0 0.15rem;
+  line-height: 1.2;
+}
+
+.db-stat-card.highlight .db-stat-value {
+  color: var(--color-positive);
+}
+
+.db-stat-hint {
+  font-size: 0.75rem;
+  color: var(--color-primary-500);
+  line-height: 1.35;
+}
+
+.ingestion-report {
+  background-color: #ffffff;
+  border: 1.5px solid var(--color-primary-200);
+  border-left: 4px solid var(--color-accent-600);
+  border-radius: var(--radius-md);
+  padding: 1rem 1.25rem;
+  margin-top: 0.875rem;
+}
+
+.ingestion-report-title {
+  font-size: var(--font-size-sm);
+  font-weight: 700;
+  color: var(--color-primary-900);
+  margin-bottom: 0.35rem;
+}
+
+.ingestion-report-summary {
+  font-size: var(--font-size-sm);
+  color: var(--color-primary-700);
+  margin-bottom: 0.75rem;
+  line-height: 1.45;
+}
+
+.ingestion-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 0.625rem;
+  margin-bottom: 0.75rem;
+}
+
+.ingestion-kpi-pill {
+  padding: 0.55rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-primary-200);
+  background-color: var(--color-primary-50);
+  text-align: center;
+}
+
+.ingestion-kpi-pill.inserted {
+  background-color: var(--color-positive-bg);
+  border-color: var(--color-positive-border);
+  color: var(--color-positive);
+}
+
+.ingestion-kpi-pill.duplicate {
+  background-color: var(--color-warning-bg);
+  border-color: var(--color-warning-border);
+  color: var(--color-warning);
+}
+
+.ingestion-kpi-pill.invalid {
+  background-color: var(--color-negative-bg);
+  border-color: var(--color-negative-border);
+  color: var(--color-negative);
+}
+
+.ingestion-kpi-num {
+  display: block;
+  font-size: 1.2rem;
+  font-weight: 800;
+  line-height: 1.1;
+}
+
+.ingestion-kpi-txt {
+  display: block;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-top: 0.2rem;
+}
+
+.ingestion-errors-details {
+  margin-top: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--color-negative);
+}
+
+.ingestion-errors-details ul {
+  margin: 0.35rem 0 0 1.25rem;
+  padding: 0;
+}
+
+.history-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.history-filter-select {
+  font-family: inherit;
+  font-size: 0.8125rem;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--color-primary-200);
+  border-radius: var(--radius-sm);
+  background-color: #ffffff;
+  color: var(--color-primary-800);
+}
+
+.actual-class-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 11.5rem;
+}
+
+.actual-class-actions {
+  display: flex;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+}
+
+.btn-validate {
+  font-family: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.22rem 0.5rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-primary-200);
+  background-color: #ffffff;
+  color: var(--color-primary-700);
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.btn-validate:hover:not(:disabled) {
+  border-color: var(--color-accent-600);
+  color: var(--color-accent-700);
+}
+
+.btn-validate.pos.selected,
+.btn-validate.pos:hover:not(:disabled) {
+  background-color: var(--color-positive-bg);
+  border-color: var(--color-positive-border);
+  color: var(--color-positive);
+}
+
+.btn-validate.neg.selected,
+.btn-validate.neg:hover:not(:disabled) {
+  background-color: var(--color-negative-bg);
+  border-color: var(--color-negative-border);
+  color: var(--color-negative);
+}
+
+.btn-validate:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.predict-validation-box {
+  margin-top: 1rem;
+  padding: 0.9rem 1rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-primary-200);
+  background-color: var(--color-primary-50);
+}
+
+.predict-validation-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  color: var(--color-primary-900);
+}
+
+.predict-validation-hint {
+  font-size: 0.76rem;
+  color: var(--color-primary-600);
+  margin: 0 0 0.6rem;
+  line-height: 1.4;
+}
+
+.model-switcher-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.model-version-row.active-row {
+  background-color: var(--color-positive-bg);
+}
+
+@keyframes kpiFlashAnim {
+  0% {
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.35);
+    border-color: var(--color-accent-600);
+  }
+  100% {
+    box-shadow: var(--shadow-card);
+    border-color: var(--color-primary-200);
+  }
+}
+
+.kpi-card.kpi-flash {
+  animation: kpiFlashAnim 0.9s ease-out;
+}
+
+.data-table.compact th,
+.data-table.compact td {
+  padding: 0.6rem 0.65rem;
+  font-size: 0.8125rem;
+}
+
+.data-table.compact th {
+  font-size: 0.72rem;
+  white-space: nowrap;
+}

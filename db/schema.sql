@@ -5,8 +5,11 @@
 -- Descripción:
 --   Implementa el almacenamiento relacional y semiestructurado para:
 --   1. Versionado, parámetros y métricas de modelos de IA (model_runs).
---   2. Registro transaccional de inferencias y auditoría de drift (predictions).
---   3. Trazabilidad de archivos cargados para re-entrenamiento (training_datasets).
+--   2. Registro unificado de inferencias, cargas CSV y validación humana (predictions).
+--      - predicted_class: Resultado generado por la IA (NULL si vino por carga CSV).
+--      - actual_class: Resultado REAL (del CSV o ingresado a mano por un humano).
+--      - Reentrenamiento usa EXCLUSIVAMENTE filas con actual_class IS NOT NULL.
+--   3. Trazabilidad y reporte de cargas CSV fila por fila (training_datasets).
 -- =============================================================================
 
 -- Extensiones recomendadas en PostgreSQL
@@ -28,7 +31,7 @@ CREATE TABLE IF NOT EXISTS model_runs (
 );
 
 COMMENT ON TABLE model_runs IS 'Almacena versiones, hiperparámetros y métricas de calidad de cada modelo entrenado según CRISP-ML(Q).';
-COMMENT ON COLUMN model_runs.model_version IS 'Identificador semántico o timestamp único de la versión del modelo (ej. v20261111180000).';
+COMMENT ON COLUMN model_runs.model_version IS 'Identificador semántico o timestamp único de la versión del modelo (ej. v20261117002816).';
 COMMENT ON COLUMN model_runs.threshold IS 'Umbral de decisión óptimo calibrado en el conjunto de validación para minimizar la función de costo 3:1.';
 COMMENT ON COLUMN model_runs.metrics IS 'Objeto JSONB con métricas de evaluación: MCC, ROC-AUC, Precision, Recall, F1 y Matriz de Confusión.';
 COMMENT ON COLUMN model_runs.parameters IS 'Objeto JSONB con los hiperparámetros óptimos seleccionados durante el modelado.';
@@ -38,16 +41,19 @@ COMMENT ON COLUMN model_runs.is_active IS 'Flag booleano que indica cuál es el 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_model_runs_single_active ON model_runs (is_active) WHERE is_active = TRUE;
 
 -- =============================================================================
--- 2. TABLA: predictions (Historial transaccional de inferencias de la API)
+-- 2. TABLA: predictions (Inferencias de IA, cargas CSV y validación humana)
 -- =============================================================================
 CREATE TABLE IF NOT EXISTS predictions (
     id SERIAL PRIMARY KEY,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    model_version VARCHAR(40) NOT NULL,
+    model_version VARCHAR(40) NULL,
     input_data JSONB NOT NULL,
-    predicted_class VARCHAR(10) NOT NULL CHECK (predicted_class IN ('>50K', '<=50K')),
-    probability DOUBLE PRECISION NOT NULL CHECK (probability >= 0.0 AND probability <= 1.0),
-    latency_ms DOUBLE PRECISION NOT NULL CHECK (latency_ms >= 0.0),
+    predicted_class VARCHAR(10) NULL CHECK (predicted_class IS NULL OR predicted_class IN ('>50K', '<=50K')),
+    actual_class VARCHAR(10) NULL CHECK (actual_class IS NULL OR actual_class IN ('>50K', '<=50K')),
+    probability DOUBLE PRECISION NULL CHECK (probability IS NULL OR (probability >= 0.0 AND probability <= 1.0)),
+    latency_ms DOUBLE PRECISION NULL CHECK (latency_ms IS NULL OR latency_ms >= 0.0),
+    source VARCHAR(20) NOT NULL DEFAULT 'prediction' CHECK (source IN ('prediction', 'csv_upload')),
+    row_hash VARCHAR(64) NULL,
     CONSTRAINT fk_predictions_model_version
         FOREIGN KEY (model_version)
         REFERENCES model_runs (model_version)
@@ -55,26 +61,33 @@ CREATE TABLE IF NOT EXISTS predictions (
         ON DELETE RESTRICT
 );
 
-COMMENT ON TABLE predictions IS 'Historial transaccional de inferencias solicitadas al endpoint POST /predict para auditoría y monitoreo de drift.';
-COMMENT ON COLUMN predictions.input_data IS 'Payload JSONB completo con las 12 características demográficas y laborales enviadas por el usuario.';
-COMMENT ON COLUMN predictions.predicted_class IS 'Categoría predicha por el modelo (>50K o <=50K).';
-COMMENT ON COLUMN predictions.probability IS 'Probabilidad calculada por la función sigmoide/árbol para la clase positiva (>50K).';
-COMMENT ON COLUMN predictions.latency_ms IS 'Tiempo de ejecución de la inferencia en milisegundos medido en el backend.';
+COMMENT ON TABLE predictions IS 'Tabla central de registros: almacena tanto inferencias de IA como filas cargadas desde CSV y validaciones humanas (ground truth).';
+COMMENT ON COLUMN predictions.input_data IS 'Payload JSONB completo con las 12 características demográficas y laborales normalizadas.';
+COMMENT ON COLUMN predictions.predicted_class IS 'Resultado generado por la IA (>50K o <=50K). NULL para filas ingresadas mediante carga CSV.';
+COMMENT ON COLUMN predictions.actual_class IS 'Resultado REAL (>50K o <=50K) ingresado por el usuario o cargado desde CSV. Única fuente válida para reentrenamiento.';
+COMMENT ON COLUMN predictions.probability IS 'Probabilidad calculada por el modelo para la clase positiva (>50K). NULL para cargas CSV.';
+COMMENT ON COLUMN predictions.latency_ms IS 'Tiempo de ejecución de la inferencia en milisegundos. NULL para cargas CSV.';
+COMMENT ON COLUMN predictions.source IS 'Origen del registro: prediction (inferencia en vivo) o csv_upload (ingesta masiva desde IU).';
+COMMENT ON COLUMN predictions.row_hash IS 'Hash SHA-256 canónico de las 12 características + actual_class para detección rápida de duplicados.';
 
 -- =============================================================================
--- 3. TABLA: training_datasets (Auditoría de cargas CSV de re-entrenamiento)
+-- 3. TABLA: training_datasets (Auditoría de cargas CSV hacia la BD)
 -- =============================================================================
 CREATE TABLE IF NOT EXISTS training_datasets (
     id SERIAL PRIMARY KEY,
     filename VARCHAR(255) NOT NULL,
     uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    row_count INTEGER NOT NULL CHECK (row_count > 0),
+    row_count INTEGER NOT NULL CHECK (row_count >= 0),
+    total_rows INTEGER NOT NULL DEFAULT 0 CHECK (total_rows >= 0),
+    inserted_rows INTEGER NOT NULL DEFAULT 0 CHECK (inserted_rows >= 0),
+    duplicate_rows INTEGER NOT NULL DEFAULT 0 CHECK (duplicate_rows >= 0),
+    invalid_rows INTEGER NOT NULL DEFAULT 0 CHECK (invalid_rows >= 0),
     file_size_bytes BIGINT,
-    status VARCHAR(50) NOT NULL DEFAULT 'uploaded' CHECK (status IN ('uploaded', 'processing', 'processed', 'error')),
+    status VARCHAR(50) NOT NULL DEFAULT 'processed' CHECK (status IN ('uploaded', 'processing', 'processed', 'error')),
     notes TEXT
 );
 
-COMMENT ON TABLE training_datasets IS 'Registro y trazabilidad de archivos CSV enviados al endpoint POST /api/v1/train/upload para re-entrenamiento.';
+COMMENT ON TABLE training_datasets IS 'Registro y trazabilidad de cada lote CSV validado fila por fila e ingerido en la tabla predictions.';
 
 -- =============================================================================
 -- 4. ÍNDICES DE ALTO RENDIMIENTO
@@ -84,6 +97,18 @@ CREATE INDEX IF NOT EXISTS idx_predictions_created_at_desc ON predictions (creat
 
 -- Optimización de filtrado por versión de modelo
 CREATE INDEX IF NOT EXISTS idx_predictions_model_version ON predictions (model_version);
+
+-- Optimización de filtrado por origen (prediction vs csv_upload)
+CREATE INDEX IF NOT EXISTS idx_predictions_source ON predictions (source);
+
+-- Optimización de búsqueda de registros entrenables (actual_class IS NOT NULL)
+CREATE INDEX IF NOT EXISTS idx_predictions_actual_class_not_null ON predictions (id) WHERE actual_class IS NOT NULL;
+
+-- Optimización de deduplicación por hash SHA-256
+CREATE INDEX IF NOT EXISTS idx_predictions_row_hash ON predictions (row_hash) WHERE row_hash IS NOT NULL;
+
+-- Unicidad estricta para evitar cargas CSV concurrentes duplicadas
+CREATE UNIQUE INDEX IF NOT EXISTS uq_predictions_csv_row_hash ON predictions (row_hash) WHERE source = 'csv_upload' AND row_hash IS NOT NULL;
 
 -- Índice GIN para búsquedas y consultas complejas dentro del JSONB de entrada
 CREATE INDEX IF NOT EXISTS idx_predictions_input_data_gin ON predictions USING GIN (input_data);
