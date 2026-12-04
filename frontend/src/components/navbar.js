@@ -94,6 +94,14 @@ export function renderNavbar(containerId) {
     }
   });
 
+  // Sincronizar botón de autenticación si otro módulo o un 401 dispara auth:logout
+  if (typeof window !== 'undefined' && !container.__hasAuthLogoutListener) {
+    window.addEventListener('auth:logout', () => {
+      updateAuthBtnState();
+    });
+    container.__hasAuthLogoutListener = true;
+  }
+
   // Suscribirse al gestor de estado para reflejar cambios de modelo en tiempo real sin F5
   stateService.subscribe((state) => {
     const dot = document.getElementById('status-dot');

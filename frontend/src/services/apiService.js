@@ -89,6 +89,12 @@ class ApiService {
       }
 
       if (!response.ok) {
+        if (response.status === 401 && endpoint !== '/api/v1/auth/login' && this.token) {
+          this.setToken(null);
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('auth:logout'));
+          }
+        }
         const errorMsg = data?.detail || `Error HTTP ${response.status}: ${response.statusText}`;
         const error = new Error(typeof errorMsg === 'string' ? errorMsg : JSON.stringify(errorMsg));
         error.status = response.status;

@@ -7,6 +7,9 @@
 import { apiService } from '../services/apiService.js';
 import { stateService } from '../services/stateService.js';
 
+let activeMetricsRequestId = 0;
+let activeModelsRequestId = 0;
+
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';
   return String(str)
@@ -244,6 +247,10 @@ export function renderMetricsDashboard(containerId) {
 
   btnRefresh.addEventListener('click', () => loadMetricsData(container));
 
+  // Suscribirse a cambios de versión activa o pestaña evitando recargas repetitivas innecesarias
+  let lastSeenModel = stateService.activeModel;
+  let lastSeenTab = stateService.activeTab;
+
   async function handleModelActivation(targetVersion, triggerBtn = null) {
     if (!targetVersion) return;
     if (!apiService.isAuthenticated()) {
@@ -255,6 +262,7 @@ export function renderMetricsDashboard(containerId) {
     if (triggerBtn) triggerBtn.disabled = true;
     try {
       const resp = await apiService.activateModel(targetVersion);
+      lastSeenModel = resp.active_model_version;
       stateService.setSystemStatus(true, resp.active_model_version, resp.threshold);
       await loadMetricsData(container, true);
       window.showToast?.(resp.message || `Modelo ${targetVersion} activado en tiempo real.`, 'success');
@@ -277,9 +285,6 @@ export function renderMetricsDashboard(containerId) {
     if (version) handleModelActivation(version, btn);
   });
 
-  // Suscribirse a cambios de versión activa o pestaña evitando recargas repetitivas innecesarias
-  let lastSeenModel = stateService.activeModel;
-  let lastSeenTab = stateService.activeTab;
   stateService.subscribe((state) => {
     const modelChanged = Boolean(state.activeModel && state.activeModel !== lastSeenModel);
     const enteredMetrics = state.activeTab === 'metrics' && lastSeenTab !== 'metrics';
@@ -301,9 +306,10 @@ export async function loadModelVersionsList(container) {
 
   if (!tbody && !selector) return;
 
+  const reqId = ++activeModelsRequestId;
   try {
     const versions = await apiService.getModels();
-    if (!Array.isArray(versions)) return;
+    if (reqId !== activeModelsRequestId || !Array.isArray(versions)) return;
 
     if (countBadge) {
       countBadge.textContent = `${versions.length} ${versions.length === 1 ? 'versión' : 'versiones'}`;
@@ -311,15 +317,24 @@ export async function loadModelVersionsList(container) {
 
     if (selector) {
       const activatable = versions.filter((v) => v.can_activate);
-      if (activatable.length === 0) {
-        selector.innerHTML = '<option value="">Sin modelos disponibles</option>';
-      } else {
-        selector.innerHTML = activatable
-          .map((v) => {
-            const label = `${v.model_version} · MCC ${Number(v.metrics?.mcc ?? 0).toFixed(4)} · θ=${Number(v.threshold).toFixed(2)}${v.is_serving ? ' (ACTIVO)' : ''}`;
-            return `<option value="${escapeHtml(v.model_version)}" ${v.is_serving ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-          })
-          .join('');
+      const versionsSig = activatable.map((v) => `${v.model_version}:${v.is_serving}:${v.threshold}`).join('|');
+      const prevSig = selector.dataset ? selector.dataset.renderedSig : selector.__renderedSig;
+      if (prevSig !== versionsSig) {
+        if (activatable.length === 0) {
+          selector.innerHTML = '<option value="">Sin modelos disponibles</option>';
+        } else {
+          selector.innerHTML = activatable
+            .map((v) => {
+              const label = `${v.model_version} · MCC ${Number(v.metrics?.mcc ?? 0).toFixed(4)} · θ=${Number(v.threshold).toFixed(2)}${v.is_serving ? ' (ACTIVO)' : ''}`;
+              return `<option value="${escapeHtml(v.model_version)}" ${v.is_serving ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+            })
+            .join('');
+        }
+        if (selector.dataset) {
+          selector.dataset.renderedSig = versionsSig;
+        } else {
+          selector.__renderedSig = versionsSig;
+        }
       }
     }
 
@@ -370,8 +385,10 @@ export async function loadModelVersionsList(container) {
 }
 
 export async function loadMetricsData(container, animateUpdate = false) {
+  const reqId = ++activeMetricsRequestId;
   try {
     const data = await apiService.getMetrics();
+    if (reqId !== activeMetricsRequestId) return;
     const metrics = data.metrics || {};
     const cm = metrics.confusion_matrix || {};
 
