@@ -93,6 +93,7 @@ def update_prediction_actual_class(
         )
 
     record.actual_class = payload.actual_class
+    record.actual_income_usd = round(float(payload.actual_income_usd), 2) if payload.actual_income_usd is not None else None
     if isinstance(record.input_data, dict):
         try:
             record.row_hash = compute_record_hash(record.input_data, payload.actual_class)

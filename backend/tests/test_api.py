@@ -611,10 +611,20 @@ class TestRobustBackendAPI(unittest.TestCase):
         stats_before = self.client.get("/api/v1/train/stats", headers=self.auth_headers).json()
         self.assertGreaterEqual(stats_before["pending_validation_predictions"], 1)
 
-        # Validar manualmente el resultado REAL
+        # Validar manualmente con monto numérico en USD (ej. $32,500 -> <=50K y luego $68,500 -> >50K)
+        patch_usd_low = self.client.patch(
+            f"/api/v1/history/{pred_id}/actual",
+            json={"actual_income_usd": 32500.0},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(patch_usd_low.status_code, 200)
+        self.assertEqual(patch_usd_low.json()["actual_class"], "<=50K")
+        self.assertEqual(patch_usd_low.json()["actual_income_usd"], 32500.0)
+
+        # Validar manualmente el resultado REAL con monto >50000 USD -> deriva automáticamente >50K
         patch_resp = self.client.patch(
             f"/api/v1/history/{pred_id}/actual",
-            json={"actual_class": ">50K"},
+            json={"actual_income_usd": 68500.0},
             headers=self.auth_headers,
         )
         self.assertEqual(patch_resp.status_code, 200)
@@ -622,6 +632,7 @@ class TestRobustBackendAPI(unittest.TestCase):
         self.assertEqual(patched["id"], pred_id)
         self.assertEqual(patched["predicted_class"], ">50K")
         self.assertEqual(patched["actual_class"], ">50K")
+        self.assertEqual(patched["actual_income_usd"], 68500.0)
         self.assertEqual(patched["source"], "prediction")
 
         # Estadísticas tras validar: human_validated sube en 1 y pending baja en 1

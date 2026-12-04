@@ -704,3 +704,58 @@
   border-color: var(--color-accent-600);
   color: #ffffff;
 }
+
+.actual-usd-row {
+  display: flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.actual-usd-input {
+  font-family: inherit;
+  font-size: 0.78rem;
+  padding: 0.28rem 0.5rem;
+  border: 1px solid var(--color-primary-200);
+  border-radius: var(--radius-sm);
+  background-color: #ffffff;
+  color: var(--color-primary-900);
+  width: 9.25rem;
+}
+
+.actual-usd-input:focus {
+  outline: none;
+  border-color: var(--color-accent-600);
+}
+
+.btn-validate.save-usd {
+  background-color: var(--color-accent-600);
+  border-color: var(--color-accent-600);
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+.btn-validate.save-usd:hover:not(:disabled) {
+  background-color: var(--color-accent-700);
+  border-color: var(--color-accent-700);
+  color: #ffffff;
+}
+
+.match-tag {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.14rem 0.45rem;
+  border-radius: var(--radius-full);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.match-tag.match-ok {
+  background-color: #dcfce7;
+  color: #166534;
+}
+
+.match-tag.match-fixed {
+  background-color: #fef3c7;
+  color: #92400e;
+}

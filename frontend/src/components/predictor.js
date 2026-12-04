@@ -274,11 +274,15 @@ export function renderPredictor(containerId) {
                 <span class="badge badge-warning" id="predict-actual-badge">Pendiente</span>
               </div>
               <p class="predict-validation-hint">
-                Registre el resultado real confirmado para incluir esta predicción en futuros reentrenamientos desde la BD (sin validación humana, la fila queda excluida).
+                Ingrese el ingreso real anual en dólares ($ USD) o elija la clase real directamente (si supera $50.000 USD se clasifica automáticamente como <strong>&gt;50K</strong>).
               </p>
+              <div class="actual-usd-row" style="margin-bottom: 0.5rem;">
+                <input type="number" id="predict-actual-usd-input" class="actual-usd-input" min="0" step="any" placeholder="Ej. 65000 o 32000 ($ USD)" aria-label="Ingreso anual real en dólares" />
+                <button type="button" id="btn-confirm-real-usd" class="btn-validate save-usd">Guardar Monto $</button>
+              </div>
               <div class="actual-class-actions">
-                <button type="button" id="btn-confirm-real-pos" class="btn-validate pos">Confirmar REAL: &gt;50K</button>
-                <button type="button" id="btn-confirm-real-neg" class="btn-validate neg">Confirmar REAL: &lt;=50K</button>
+                <button type="button" id="btn-confirm-real-pos" class="btn-validate pos">Marcar REAL: &gt;50K</button>
+                <button type="button" id="btn-confirm-real-neg" class="btn-validate neg">Marcar REAL: &lt;=50K</button>
               </div>
             </div>
 
@@ -356,13 +360,15 @@ function setupPredictorEvents(container) {
     window.showToast?.('Perfil de Riesgo cargado en el formulario. Presione "Emitir Dictamen Crediticio" para evaluar.', 'info');
   });
 
-  // Botones de validación humana directa en el dictamen
+  // Botones de validación humana directa en el dictamen (por monto real $ USD o por categoría)
   let lastPredictionId = null;
   const btnConfirmPos = container.querySelector('#btn-confirm-real-pos');
   const btnConfirmNeg = container.querySelector('#btn-confirm-real-neg');
+  const btnConfirmUsd = container.querySelector('#btn-confirm-real-usd');
+  const inputActualUsd = container.querySelector('#predict-actual-usd-input');
   const actualBadge = container.querySelector('#predict-actual-badge');
 
-  async function handleConfirmReal(actualVal) {
+  async function handleConfirmReal(actualVal = null, actualUsd = null) {
     if (!lastPredictionId) return;
     if (!apiService.isAuthenticated()) {
       window.showToast?.('Inicie sesión como analista para registrar el resultado REAL.', 'error');
@@ -371,15 +377,20 @@ function setupPredictorEvents(container) {
     }
     if (btnConfirmPos) btnConfirmPos.disabled = true;
     if (btnConfirmNeg) btnConfirmNeg.disabled = true;
+    if (btnConfirmUsd) btnConfirmUsd.disabled = true;
     try {
-      await apiService.updateActualClass(lastPredictionId, actualVal);
+      const updated = await apiService.updateActualClass(lastPredictionId, actualVal, actualUsd);
+      const resolvedClass = updated.actual_class || actualVal;
+      const usdSuffix = (updated.actual_income_usd !== null && updated.actual_income_usd !== undefined)
+        ? ` ($${Number(updated.actual_income_usd).toLocaleString()} USD)`
+        : '';
       if (actualBadge) {
-        actualBadge.textContent = `REAL: ${actualVal}`;
-        actualBadge.className = `badge ${actualVal === '>50K' ? 'badge-positive' : 'badge-negative'}`;
+        actualBadge.textContent = `REAL: ${resolvedClass}${usdSuffix}`;
+        actualBadge.className = `badge ${resolvedClass === '>50K' ? 'badge-positive' : 'badge-negative'}`;
       }
-      btnConfirmPos?.classList.toggle('selected', actualVal === '>50K');
-      btnConfirmNeg?.classList.toggle('selected', actualVal === '<=50K');
-      window.showToast?.(`Resultado REAL "${actualVal}" guardado en registro #${lastPredictionId}.`, 'success');
+      btnConfirmPos?.classList.toggle('selected', resolvedClass === '>50K');
+      btnConfirmNeg?.classList.toggle('selected', resolvedClass === '<=50K');
+      window.showToast?.(`Resultado REAL "${resolvedClass}${usdSuffix}" guardado en registro #${lastPredictionId}.`, 'success');
       const histContainer = document.getElementById('tab-history');
       if (histContainer) loadHistory(histContainer, 15, 0, true, true);
       const retrainContainer = document.getElementById('tab-retrain');
@@ -389,11 +400,21 @@ function setupPredictorEvents(container) {
     } finally {
       if (btnConfirmPos) btnConfirmPos.disabled = false;
       if (btnConfirmNeg) btnConfirmNeg.disabled = false;
+      if (btnConfirmUsd) btnConfirmUsd.disabled = false;
     }
   }
 
-  btnConfirmPos?.addEventListener('click', () => handleConfirmReal('>50K'));
-  btnConfirmNeg?.addEventListener('click', () => handleConfirmReal('<=50K'));
+  btnConfirmPos?.addEventListener('click', () => handleConfirmReal('>50K', null));
+  btnConfirmNeg?.addEventListener('click', () => handleConfirmReal('<=50K', null));
+  btnConfirmUsd?.addEventListener('click', () => {
+    const raw = inputActualUsd?.value?.trim();
+    if (!raw || isNaN(Number(raw)) || Number(raw) < 0) {
+      window.showToast?.('Ingrese un monto anual válido en USD (ej. 65000 o 32000).', 'error');
+      inputActualUsd?.focus();
+      return;
+    }
+    handleConfirmReal(null, Number(raw));
+  });
 
   // Envío del formulario
   form.addEventListener('submit', async (e) => {
@@ -481,6 +502,8 @@ function displayPredictionResult(res, container) {
       }
       btnConfirmPos?.classList.remove('selected');
       btnConfirmNeg?.classList.remove('selected');
+      const usdInp = container.querySelector('#predict-actual-usd-input');
+      if (usdInp) usdInp.value = '';
     } else {
       validationBox.classList.add('hidden');
     }

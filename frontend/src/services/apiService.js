@@ -168,11 +168,16 @@ class ApiService {
     return this._request(`/api/v1/history${query}`, { method: 'GET' });
   }
 
-  // 5b. Registrar Resultado REAL validado a mano por un humano
-  async updateActualClass(predictionId, actualClass) {
+  // 5b. Registrar Resultado REAL validado a mano (por monto en USD o por clase directa)
+  async updateActualClass(predictionId, actualClass = null, actualIncomeUsd = null) {
+    const body = {};
+    if (actualClass) body.actual_class = actualClass;
+    if (actualIncomeUsd !== null && actualIncomeUsd !== undefined && actualIncomeUsd !== '') {
+      body.actual_income_usd = Number(actualIncomeUsd);
+    }
     return this._request(`/api/v1/history/${encodeURIComponent(predictionId)}/actual`, {
       method: 'PATCH',
-      body: { actual_class: actualClass },
+      body,
     });
   }
 

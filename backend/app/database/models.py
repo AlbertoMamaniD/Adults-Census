@@ -60,6 +60,8 @@ class Prediction(Base):
     predicted_class = Column(String(10), nullable=True)
     # Resultado REAL (ingresado desde CSV o validado manualmente por humano). Unica fuente para reentrenar.
     actual_class = Column(String(10), nullable=True)
+    # Monto real anual en USD ingresado opcionalmente por el encargado (si >50000 => '>50K', sino '<=50K')
+    actual_income_usd = Column(Float, nullable=True)
     probability = Column(Float, nullable=True)
     latency_ms = Column(Float, nullable=True)
     # Origen del registro: 'prediction' (inferencia IA) o 'csv_upload' (carga masiva desde IU)

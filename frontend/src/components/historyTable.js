@@ -238,8 +238,44 @@ export function renderHistoryTable(containerId) {
     loadHistory(container, pageLimit, curOff, false, true);
   });
 
-  // Delegación de eventos para botones de validación manual (Resultado REAL)
+  // Delegación de eventos para validación manual (por monto real en $ USD o por botón directo)
   tbody.addEventListener('click', async (e) => {
+    const saveNumBtn = e.target.closest ? e.target.closest('button[data-action="save-actual-usd"]') : null;
+    if (saveNumBtn) {
+      const predId = saveNumBtn.getAttribute('data-pred-id');
+      const rowEl = saveNumBtn.closest('tr');
+      const inputEl = rowEl?.querySelector('input[data-role="actual-usd-input"]');
+      const rawVal = inputEl?.value?.trim();
+      if (!predId || rawVal === undefined || rawVal === '') {
+        window.showToast?.('Ingrese el monto anual real en USD (ej. 65000 o 32000).', 'error');
+        inputEl?.focus();
+        return;
+      }
+      const numVal = Number(rawVal);
+      if (isNaN(numVal) || numVal < 0) {
+        window.showToast?.('El monto real debe ser un número mayor o igual a 0.', 'error');
+        inputEl?.focus();
+        return;
+      }
+
+      saveNumBtn.disabled = true;
+      try {
+        const updated = await apiService.updateActualClass(predId, null, numVal);
+        window.showToast?.(
+          `Registro #${predId}: Ingreso real $${numVal.toLocaleString()} USD guardado → Clase REAL: ${updated.actual_class}.`,
+          'success'
+        );
+        const curOff = parseInt(container.dataset.offset || '0', 10);
+        await loadHistory(container, pageLimit, curOff, true, true);
+        const retrainPane = document.getElementById('tab-retrain');
+        if (retrainPane) loadTrainingStats(retrainPane);
+      } catch (err) {
+        window.showToast?.(`Error al guardar monto real: ${err.message}`, 'error');
+        saveNumBtn.disabled = false;
+      }
+      return;
+    }
+
     const btn = e.target.closest ? e.target.closest('button[data-action="set-actual"]') : null;
     if (!btn) return;
 
@@ -252,7 +288,7 @@ export function renderHistoryTable(containerId) {
     siblingBtns.forEach((b) => { b.disabled = true; });
 
     try {
-      await apiService.updateActualClass(predId, actualVal);
+      await apiService.updateActualClass(predId, actualVal, null);
       window.showToast?.(
         `Registro #${predId}: Resultado REAL "${actualVal}" guardado. Habilitado para reentrenamiento.`,
         'success'
@@ -336,9 +372,9 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
     }
 
     const currentSig = Array.from(tbody.querySelectorAll('tr[data-id]'))
-      .map((el) => `${el.getAttribute('data-id')}:${el.getAttribute('data-actual') || ''}`)
+      .map((el) => `${el.getAttribute('data-id')}:${el.getAttribute('data-actual') || ''}:${el.getAttribute('data-usd') || ''}`)
       .join(',');
-    const newSig = items.map((r) => `${r.id}:${r.actual_class || ''}`).join(',');
+    const newSig = items.map((r) => `${r.id}:${r.actual_class || ''}:${r.actual_income_usd ?? ''}`).join(',');
 
     if (forceRender || currentSig !== newSig) {
       tbody.innerHTML = items.map((row) => {
@@ -358,18 +394,33 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
           : '<span style="color: var(--color-primary-400); font-size: 0.8125rem;">N/A</span>';
 
         const actualVal = row.actual_class;
+        const actualUsd = row.actual_income_usd;
+        const usdTag = (actualUsd !== null && actualUsd !== undefined)
+          ? ` ($${Number(actualUsd).toLocaleString()} USD)`
+          : '';
+
         let actualBadgeHtml = '<span class="badge badge-warning">Pendiente (Excluido)</span>';
         if (actualVal === '>50K') {
-          actualBadgeHtml = '<span class="badge badge-positive">REAL: &gt;50K</span>';
+          actualBadgeHtml = `<span class="badge badge-positive">REAL: &gt;50K${escapeHtml(usdTag)}</span>`;
         } else if (actualVal === '<=50K') {
-          actualBadgeHtml = '<span class="badge badge-negative">REAL: &lt;=50K</span>';
+          actualBadgeHtml = `<span class="badge badge-negative">REAL: &lt;=50K${escapeHtml(usdTag)}</span>`;
+        }
+
+        // Indicador claro de coincidencia IA vs REAL cuando existen ambos
+        let matchBadgeHtml = '';
+        if (hasAiPred && actualVal) {
+          if (row.predicted_class === actualVal) {
+            matchBadgeHtml = '<span class="match-tag match-ok">IA Acertó</span>';
+          } else {
+            matchBadgeHtml = '<span class="match-tag match-fixed">Corregido por Humano</span>';
+          }
         }
 
         const dateStr = new Date(row.created_at).toLocaleString();
         const inp = row.input_data || {};
 
         return `
-          <tr data-id="${escapeHtml(row.id)}" data-actual="${escapeHtml(actualVal || '')}">
+          <tr data-id="${escapeHtml(row.id)}" data-actual="${escapeHtml(actualVal || '')}" data-usd="${escapeHtml(actualUsd ?? '')}">
             <td><strong style="color: var(--color-accent-600); font-weight: 700;">#${escapeHtml(row.id)}</strong></td>
             <td style="white-space: nowrap; font-size: 0.8125rem;">${escapeHtml(dateStr)}</td>
             <td>${originBadge}</td>
@@ -381,13 +432,22 @@ export async function loadHistory(container, limit = 15, offset = null, isSilent
             <td>${aiCellHtml}</td>
             <td>
               <div class="actual-class-cell">
-                <div>${actualBadgeHtml}</div>
-                <div class="actual-class-actions">
-                  <button type="button" class="btn-validate pos ${actualVal === '>50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val=">50K" title="Guardar resultado REAL como >50K">
-                    ✓ REAL &gt;50K
+                <div style="display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center;">
+                  ${actualBadgeHtml}
+                  ${matchBadgeHtml}
+                </div>
+                <div class="actual-usd-row">
+                  <input type="number" class="actual-usd-input" data-role="actual-usd-input" min="0" step="any" placeholder="Ingreso real $ USD" value="${escapeHtml(actualUsd ?? '')}" aria-label="Ingreso anual real en dólares" />
+                  <button type="button" class="btn-validate save-usd" data-action="save-actual-usd" data-pred-id="${escapeHtml(row.id)}" title="Guardar monto real en USD (>50000 clasifica como >50K)">
+                    Guardar $
                   </button>
-                  <button type="button" class="btn-validate neg ${actualVal === '<=50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val="<=50K" title="Guardar resultado REAL como <=50K">
-                    ✕ REAL &lt;=50K
+                </div>
+                <div class="actual-class-actions">
+                  <button type="button" class="btn-validate pos ${actualVal === '>50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val=">50K" title="Marcar directamente como >50K">
+                    &gt;50K
+                  </button>
+                  <button type="button" class="btn-validate neg ${actualVal === '<=50K' ? 'selected' : ''}" data-action="set-actual" data-pred-id="${escapeHtml(row.id)}" data-actual-val="<=50K" title="Marcar directamente como <=50K">
+                    &lt;=50K
                   </button>
                 </div>
               </div>

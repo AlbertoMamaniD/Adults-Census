@@ -10,9 +10,10 @@ ALTER TABLE predictions ALTER COLUMN predicted_class DROP NOT NULL;
 ALTER TABLE predictions ALTER COLUMN probability DROP NOT NULL;
 ALTER TABLE predictions ALTER COLUMN latency_ms DROP NOT NULL;
 
--- 2. Agregar columnas de Resultado REAL, Origen y Hash de Deduplicación
+-- 2. Agregar columnas de Resultado REAL, Ingreso Real en USD, Origen y Hash de Deduplicación
 ALTER TABLE predictions
     ADD COLUMN IF NOT EXISTS actual_class VARCHAR(10) NULL,
+    ADD COLUMN IF NOT EXISTS actual_income_usd DOUBLE PRECISION NULL,
     ADD COLUMN IF NOT EXISTS source VARCHAR(20) NOT NULL DEFAULT 'prediction',
     ADD COLUMN IF NOT EXISTS row_hash VARCHAR(64) NULL;
 
@@ -23,6 +24,12 @@ BEGIN
         ALTER TABLE predictions
             ADD CONSTRAINT chk_predictions_actual_class
             CHECK (actual_class IS NULL OR actual_class IN ('>50K', '<=50K'));
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_predictions_actual_income_usd') THEN
+        ALTER TABLE predictions
+            ADD CONSTRAINT chk_predictions_actual_income_usd
+            CHECK (actual_income_usd IS NULL OR actual_income_usd >= 0.0);
     END IF;
 
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_predictions_source') THEN
