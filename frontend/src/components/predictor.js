@@ -23,7 +23,7 @@ export function renderPredictor(containerId) {
       <div class="bank-callout-text">
         <h4>Sistema Inteligente de Evaluación y Precalificación de Crédito</h4>
         <p>
-          Esta herramienta analiza la información sociodemográfica y patrimonial del solicitante para determinar si tiene una capacidad económica anual superior a <strong>$50.000 USD</strong>. Permite precalificar productos de alto monto de forma ágil, aplicando un umbral conservador de seguridad (θ = 0.77) para prevenir la mora y resguardar el capital del banco.
+          Esta herramienta analiza la información sociodemográfica y patrimonial del solicitante para determinar si tiene una capacidad económica anual superior a <strong>$50.000 USD</strong>. Permite precalificar productos de alto monto de forma ágil, aplicando el umbral calibrado activo (<strong id="predictor-banner-threshold">θ = 0.77</strong>) para prevenir la mora y resguardar el capital del banco.
         </p>
       </div>
     </div>
@@ -308,22 +308,34 @@ function setupPredictorEvents(container) {
   stateService.subscribe((state) => {
     const versionEl = container.querySelector('#result-model-version');
     const threshLabel = container.querySelector('#prob-threshold-label');
+    const bannerThresh = container.querySelector('#predictor-banner-threshold');
     if (versionEl && state.activeModel) {
       versionEl.textContent = state.activeModel;
     }
-    if (threshLabel && state.threshold) {
-      threshLabel.textContent = `Filtro Bancario: ${(state.threshold * 100).toFixed(1)}%`;
+    if (state.threshold !== null && state.threshold !== undefined) {
+      if (threshLabel) {
+        threshLabel.textContent = `Filtro Bancario: ${(Number(state.threshold) * 100).toFixed(1)}%`;
+      }
+      if (bannerThresh) {
+        bannerThresh.textContent = `θ = ${Number(state.threshold).toFixed(2)}`;
+      }
     }
   });
 
   // Inicialización de badge y umbral con el estado actual
   const initVersion = container.querySelector('#result-model-version');
   const initThresh = container.querySelector('#prob-threshold-label');
+  const initBannerThresh = container.querySelector('#predictor-banner-threshold');
   if (initVersion && stateService.activeModel) {
     initVersion.textContent = stateService.activeModel;
   }
-  if (initThresh && stateService.threshold) {
-    initThresh.textContent = `Filtro Bancario: ${(stateService.threshold * 100).toFixed(1)}%`;
+  if (stateService.threshold !== null && stateService.threshold !== undefined) {
+    if (initThresh) {
+      initThresh.textContent = `Filtro Bancario: ${(Number(stateService.threshold) * 100).toFixed(1)}%`;
+    }
+    if (initBannerThresh) {
+      initBannerThresh.textContent = `θ = ${Number(stateService.threshold).toFixed(2)}`;
+    }
   }
 
   // Botón Ejemplo Solvente
@@ -406,14 +418,22 @@ function setupPredictorEvents(container) {
 
   btnConfirmPos?.addEventListener('click', () => handleConfirmReal('>50K', null));
   btnConfirmNeg?.addEventListener('click', () => handleConfirmReal('<=50K', null));
-  btnConfirmUsd?.addEventListener('click', () => {
+  const submitPredictUsd = () => {
     const raw = inputActualUsd?.value?.trim();
-    if (!raw || isNaN(Number(raw)) || Number(raw) < 0) {
-      window.showToast?.('Ingrese un monto anual válido en USD (ej. 65000 o 32000).', 'error');
+    const num = Number(raw);
+    if (!raw || !Number.isFinite(num) || num < 0 || num > 100000000) {
+      window.showToast?.('Ingrese un monto anual válido en USD entre 0 y 100,000,000 (ej. 65000 o 32000).', 'error');
       inputActualUsd?.focus();
       return;
     }
-    handleConfirmReal(null, Number(raw));
+    handleConfirmReal(null, num);
+  };
+  btnConfirmUsd?.addEventListener('click', submitPredictUsd);
+  inputActualUsd?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitPredictUsd();
+    }
   });
 
   // Envío del formulario

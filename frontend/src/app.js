@@ -108,12 +108,11 @@ function setupLoginModal() {
       window.showToast('Autenticación exitosa. Privilegios concedidos.', 'success');
       window.closeLoginModal();
 
-      // Refrescar vistas que requieren permisos
-      if (stateService.activeTab === 'history') {
-        renderHistoryTable('tab-history');
-      } else if (stateService.activeTab === 'retrain') {
-        renderRetrainCenter('tab-retrain');
-      }
+      // Refrescar vistas que requieren permisos sin destruir DOM ni perder filtros activos
+      const histPane = document.getElementById('tab-history');
+      if (histPane) loadHistory(histPane, 15, null, false, true);
+      const retrainPane = document.getElementById('tab-retrain');
+      if (retrainPane) loadTrainingStats(retrainPane);
     } catch (err) {
       if (errorMsg) {
         errorMsg.textContent = err.message || 'Credenciales inválidas. Verifique usuario y contraseña.';

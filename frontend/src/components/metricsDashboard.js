@@ -417,6 +417,12 @@ export async function loadMetricsData(container, animateUpdate = false) {
     if (elThresh) elThresh.textContent = threshPct !== '--' ? `${threshPct}%` : '--';
     if (elVersionInline) elVersionInline.textContent = data.model_version || '--';
 
+    // Colorear metas de KPI dinámicamente (verde si cumple meta regulatoria, ámbar si lote pequeño quedó por debajo)
+    container.querySelector('#kpi-mcc-goal')?.classList?.toggle('goal-warn', mccNum !== null && mccNum < 0.55);
+    container.querySelector('#kpi-roc-goal')?.classList?.toggle('goal-warn', rocNum !== null && rocNum < 0.85);
+    container.querySelector('#kpi-precision-goal')?.classList?.toggle('goal-warn', precNum !== null && precNum < 0.75);
+    container.querySelector('#kpi-recall-goal')?.classList?.toggle('goal-warn', recNum !== null && recNum < 0.60);
+
     if (elRocSub && rocNum !== null) {
       elRocSub.textContent = `Capacidad discriminativa actual del ${(rocNum * 100).toFixed(1)}% para separar perfiles solventes de insolventes.`;
     }
@@ -460,8 +466,14 @@ export async function loadMetricsData(container, animateUpdate = false) {
       elBannerSummary.innerHTML = `Este panel expone en tiempo real el rendimiento de la versión <strong>${escapeHtml(data.model_version)}</strong>${trainRowsInfo} sobre una muestra independiente de <strong>${totalEvals.toLocaleString()} solicitudes</strong>, calibrada bajo penalización asimétrica de mora (FP = 3x vs FN = 1x).`;
     }
 
-    if (elCmSubtitle && metrics.training_rows_used) {
-      elCmSubtitle.textContent = `Evaluación sobre el 20% de prueba (${totalEvals.toLocaleString()} filas) de ${Number(metrics.training_rows_used).toLocaleString()} registros reales (${Number(metrics.csv_rows_used || 0).toLocaleString()} CSV + ${Number(metrics.human_validated_rows_used || 0).toLocaleString()} validados a mano).`;
+    if (elCmSubtitle) {
+      if (metrics.training_rows_used) {
+        elCmSubtitle.textContent = `Evaluación sobre el 20% de prueba (${totalEvals.toLocaleString()} filas) de ${Number(metrics.training_rows_used).toLocaleString()} registros reales (${Number(metrics.csv_rows_used || 0).toLocaleString()} CSV + ${Number(metrics.human_validated_rows_used || 0).toLocaleString()} validados a mano).`;
+      } else if (totalEvals > 0) {
+        elCmSubtitle.textContent = `Evaluación independiente sobre el 20% de solicitudes no vistas (${totalEvals.toLocaleString()} registros del conjunto de prueba base).`;
+      } else {
+        elCmSubtitle.textContent = 'Prueba independiente sobre el 20% de solicitudes no vistas durante el entrenamiento.';
+      }
     }
 
     if (elTnDesc) {
@@ -485,8 +497,9 @@ export async function loadMetricsData(container, animateUpdate = false) {
         : 'Sin evaluaciones registradas.';
     }
     if (elPolicyThresh) {
+      const precPhrase = precNum !== null ? ` logrando ${(precNum * 100).toFixed(1)}% de precisión en aprobaciones.` : '.';
       elPolicyThresh.innerHTML = (threshVal !== '--' && hasCm)
-        ? `• <strong>Umbral Óptimo Calibrado θ = ${threshVal} (${threshPct}%):</strong> Optimizado contra la función de costo asimétrica (Costo = ${expectedCost.toLocaleString()} pts de riesgo) asegurando más de 75% de precisión en aprobaciones.`
+        ? `• <strong>Umbral Óptimo Calibrado θ = ${threshVal} (${threshPct}%):</strong> Optimizado contra la función de costo asimétrica (Costo = ${expectedCost.toLocaleString()} pts de riesgo)${precPhrase}`
         : '• <strong>Política Patrimonial:</strong> Optimizado contra la función de costo asimétrica 3:1.';
     }
 

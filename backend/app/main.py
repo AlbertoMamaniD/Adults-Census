@@ -399,7 +399,7 @@ def health_check(response: Response):
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "active_model_version": ml_service.model_version,
-        "threshold": ml_service.threshold,
+        "threshold": round(float(ml_service.threshold), 4),
         "database": db_status,
         "model_loaded": model_ok,
     }

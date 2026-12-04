@@ -3,7 +3,7 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.database.connection import SessionLocal, get_db
@@ -51,25 +51,32 @@ def get_training_database_stats(
     db: Session = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
-    total_records = db.query(func.count(Prediction.id)).scalar() or 0
-    csv_records = db.query(func.count(Prediction.id)).filter(Prediction.source == "csv_upload").scalar() or 0
-    ai_predictions = db.query(func.count(Prediction.id)).filter(Prediction.source == "prediction").scalar() or 0
-    human_validated_predictions = (
-        db.query(func.count(Prediction.id))
-        .filter(Prediction.source == "prediction", Prediction.actual_class.isnot(None))
-        .scalar()
-        or 0
+    row = (
+        db.query(
+            func.count(Prediction.id).label("total_records"),
+            func.sum(case((Prediction.source == "csv_upload", 1), else_=0)).label("csv_records"),
+            func.sum(case((Prediction.source == "prediction", 1), else_=0)).label("ai_predictions"),
+            func.sum(
+                case(
+                    ((Prediction.source == "prediction") & (Prediction.actual_class.isnot(None)), 1),
+                    else_=0,
+                )
+            ).label("human_validated_predictions"),
+            func.sum(case((Prediction.actual_class.isnot(None), 1), else_=0)).label("trainable_records"),
+            func.sum(case((Prediction.actual_class == ">50K", 1), else_=0)).label("trainable_positive"),
+            func.sum(case((Prediction.actual_class == "<=50K", 1), else_=0)).label("trainable_negative"),
+        )
+        .one()
     )
+
+    total_records = int(row.total_records or 0)
+    csv_records = int(row.csv_records or 0)
+    ai_predictions = int(row.ai_predictions or 0)
+    human_validated_predictions = int(row.human_validated_predictions or 0)
     pending_validation_predictions = ai_predictions - human_validated_predictions
-    trainable_records = (
-        db.query(func.count(Prediction.id)).filter(Prediction.actual_class.isnot(None)).scalar() or 0
-    )
-    trainable_positive = (
-        db.query(func.count(Prediction.id)).filter(Prediction.actual_class == ">50K").scalar() or 0
-    )
-    trainable_negative = (
-        db.query(func.count(Prediction.id)).filter(Prediction.actual_class == "<=50K").scalar() or 0
-    )
+    trainable_records = int(row.trainable_records or 0)
+    trainable_positive = int(row.trainable_positive or 0)
+    trainable_negative = int(row.trainable_negative or 0)
 
     return DatabaseTrainingStatsResponse(
         total_records=total_records,

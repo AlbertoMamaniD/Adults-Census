@@ -258,12 +258,12 @@ export function renderHistoryTable(containerId) {
   function updateUsdPreview() {
     if (!modalUsdInput || !modalUsdPreview) return;
     const raw = modalUsdInput.value.trim();
-    if (!raw || isNaN(Number(raw)) || Number(raw) < 0) {
+    const val = Number(raw);
+    if (!raw || !Number.isFinite(val) || val < 0 || val > 100000000) {
       modalUsdPreview.textContent = '';
       modalUsdPreview.className = 'detail-usd-preview';
       return;
     }
-    const val = Number(raw);
     const derived = val > 50000 ? '>50K' : '<=50K';
     modalUsdPreview.textContent = `Clasificación automática para $${val.toLocaleString()} USD/año → ${derived} (${val > 50000 ? 'Solvente' : 'No califica'})`;
     modalUsdPreview.className = `detail-usd-preview ${val > 50000 ? 'pos' : 'neg'}`;
@@ -392,16 +392,24 @@ export function renderHistoryTable(containerId) {
     }
   }
 
-  modalUsdInput?.addEventListener('input', updateUsdPreview);
-  btnModalSaveUsd?.addEventListener('click', () => {
+  const submitModalUsd = () => {
     const raw = modalUsdInput?.value?.trim();
-    if (!raw || isNaN(Number(raw)) || Number(raw) < 0) {
-      window.showToast?.('Ingrese un monto anual real válido en USD (ej. 65000 o 32000).', 'error');
+    const num = Number(raw);
+    if (!raw || !Number.isFinite(num) || num < 0 || num > 100000000) {
+      window.showToast?.('Ingrese un monto anual real válido en USD entre 0 y 100,000,000 (ej. 65000 o 32000).', 'error');
       modalUsdInput?.focus();
       return;
     }
-    saveModalValidation(null, Number(raw));
+    saveModalValidation(null, num);
+  };
+  modalUsdInput?.addEventListener('input', updateUsdPreview);
+  modalUsdInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitModalUsd();
+    }
   });
+  btnModalSaveUsd?.addEventListener('click', submitModalUsd);
   btnModalSetPos?.addEventListener('click', () => saveModalValidation('>50K', null));
   btnModalSetNeg?.addEventListener('click', () => saveModalValidation('<=50K', null));
 
