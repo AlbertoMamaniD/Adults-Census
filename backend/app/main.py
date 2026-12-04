@@ -106,18 +106,19 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Aviso de inicialización SQLite en arranque: {e}")
     else:
-        schema_err: RuntimeError | None = None
+        pg_connected = False
         try:
             with engine.connect() as conn:
+                pg_connected = True
                 logger.info("Conexión con Supabase PostgreSQL establecida correctamente.")
-            ensure_postgres_schema_migrated(engine, settings.REPO_ROOT)
-        except RuntimeError as rt_err:
-            schema_err = rt_err
         except Exception as e:
             logger.warning(f"Aviso de conexión a base de datos en arranque: {e}")
-        if schema_err is not None:
-            logger.error(str(schema_err))
-            raise schema_err
+
+        if pg_connected:
+            # Qodo PR #7 Findings #1 y #2: La verificación y migración del esquema PostgreSQL
+            # corre fuera del probe de conexión para que cualquier fallo (inspección, I/O, DDL
+            # o esquema incompleto) aborte el arranque preservando la excepción original.
+            ensure_postgres_schema_migrated(engine, settings.REPO_ROOT)
 
     # 2. Precargar modelo en memoria y asegurar coherencia referencial en base de datos (Qodo Finding 8)
     try:

@@ -4,7 +4,13 @@
 -- sin perder los datos históricos existentes.
 -- =============================================================================
 
--- 1. Hacer nullables las columnas de inferencia IA en predictions (para cargas CSV)
+-- 1. Asegurar existencia de las columnas de inferencia IA (esquemas heredados parciales) y hacerlas nullables
+ALTER TABLE predictions
+    ADD COLUMN IF NOT EXISTS model_version VARCHAR(40) NULL,
+    ADD COLUMN IF NOT EXISTS predicted_class VARCHAR(10) NULL,
+    ADD COLUMN IF NOT EXISTS probability DOUBLE PRECISION NULL,
+    ADD COLUMN IF NOT EXISTS latency_ms DOUBLE PRECISION NULL;
+
 ALTER TABLE predictions ALTER COLUMN model_version DROP NOT NULL;
 ALTER TABLE predictions ALTER COLUMN predicted_class DROP NOT NULL;
 ALTER TABLE predictions ALTER COLUMN probability DROP NOT NULL;

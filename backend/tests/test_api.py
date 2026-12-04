@@ -1688,6 +1688,114 @@ class TestRobustBackendAPI(unittest.TestCase):
                     db.query(Prediction).filter(Prediction.id.in_(created_ids)).delete(synchronize_session=False)
                     db.commit()
 
+    def test_35_pr7_qodo_followup_pg_tables_index_legacy_and_startup_failfast(self):
+        """Qodo PR #7 Follow-ups (#1, #2, #4, #5): Tablas PG ausentes, índice único parcial CSV, columnas IA faltantes y fail-fast en lifespan."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+        from app import main as main_module
+        from app.database import pg_migrations
+
+        def _make_fake_conn(col_rows, idx_rows):
+            conn = MagicMock()
+            def _exec(stmt, *args, **kwargs):
+                sql_str = str(stmt)
+                res = MagicMock()
+                if "information_schema.columns" in sql_str:
+                    res.fetchall.return_value = col_rows
+                elif "pg_indexes" in sql_str:
+                    res.fetchall.return_value = idx_rows
+                else:
+                    res.fetchall.return_value = []
+                return res
+            conn.execute.side_effect = _exec
+            return conn
+
+        # 1. Finding #1a: Base PostgreSQL completamente vacía -> debe detectar las 3 tablas ausentes
+        empty_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn([], []))
+        self.assertEqual(
+            empty_gaps.get("missing_tables"),
+            {"model_runs", "predictions", "training_datasets"},
+        )
+
+        # 2. Finding #1b: Base PostgreSQL parcialmente inicializada (falta solo training_datasets)
+        pred_full_cols = [
+            ("model_runs", "id", "NO"),
+            ("predictions", "id", "NO"),
+            ("predictions", "created_at", "NO"),
+            ("predictions", "model_version", "YES"),
+            ("predictions", "input_data", "NO"),
+            ("predictions", "predicted_class", "YES"),
+            ("predictions", "actual_class", "YES"),
+            ("predictions", "actual_income_usd", "YES"),
+            ("predictions", "validated_at", "YES"),
+            ("predictions", "probability", "YES"),
+            ("predictions", "latency_ms", "YES"),
+            ("predictions", "source", "NO"),
+            ("predictions", "row_hash", "YES"),
+        ]
+        valid_csv_idx = [
+            (
+                "uq_predictions_csv_row_hash",
+                "CREATE UNIQUE INDEX uq_predictions_csv_row_hash ON public.predictions USING btree (row_hash) "
+                "WHERE (((source)::text = 'csv_upload'::text) AND (row_hash IS NOT NULL))",
+            )
+        ]
+        partial_table_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(pred_full_cols, valid_csv_idx))
+        self.assertEqual(partial_table_gaps.get("missing_tables"), {"training_datasets"})
+
+        # 3. Finding #5: Columnas completas pero falta el índice único parcial CSV -> debe detectarse como gap
+        td_full_cols = [
+            ("training_datasets", c, "NO") for c in pg_migrations.REQUIRED_TRAINING_DATASETS_COLS
+        ]
+        all_cols = pred_full_cols + td_full_cols
+        missing_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, []))
+        self.assertEqual(
+            missing_idx_gaps.get("predictions_missing_indexes"),
+            {"uq_predictions_csv_row_hash"},
+        )
+        # Con el índice único parcial presente, no debe haber gaps
+        complete_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, valid_csv_idx))
+        self.assertEqual(complete_gaps, {})
+
+        # 4. Finding #4: Esquema heredado sin una columna de IA (ej. model_version) -> SQL debe agregarla antes de DROP NOT NULL
+        mig_sql = (settings.REPO_ROOT / "db" / "migration_evaluacion_final.sql").read_text(encoding="utf-8")
+        for ai_col in ("model_version", "predicted_class", "probability", "latency_ms"):
+            add_pos = mig_sql.find(f"ADD COLUMN IF NOT EXISTS {ai_col}")
+            drop_pos = mig_sql.find(f"ALTER COLUMN {ai_col} DROP NOT NULL")
+            self.assertGreater(add_pos, -1, f"Falta ADD COLUMN IF NOT EXISTS {ai_col} en migration_evaluacion_final.sql")
+            self.assertGreater(drop_pos, add_pos, f"ALTER COLUMN {ai_col} DROP NOT NULL debe ir después de ADD COLUMN IF NOT EXISTS")
+
+        # Si falta una columna base no auto-migrable (ej. input_data), el mensaje distingue esquema incompatible
+        fake_engine = MagicMock()
+        fake_engine.dialect.name = "postgresql"
+        fake_engine.connect.return_value.__enter__.return_value = MagicMock()
+        fake_engine.begin.side_effect = PermissionError("denied")
+        with patch.object(
+            pg_migrations,
+            "_inspect_pg_schema_gaps",
+            return_value={"predictions_missing": {"input_data"}},
+        ):
+            with self.assertRaises(RuntimeError) as ctx_legacy:
+                pg_migrations.ensure_postgres_schema_migrated(fake_engine, settings.REPO_ROOT)
+            self.assertIn("incompatible", str(ctx_legacy.exception).lower())
+
+        # 5. Finding #2: Errores no-RuntimeError (ej. OSError en inspección/lectura SQL) deben abortar lifespan preservando excepción
+        from unittest.mock import PropertyMock
+
+        async def _run_lifespan():
+            async with main_module.lifespan(main_module.app):
+                pass
+
+        fake_pg_engine = MagicMock()
+        fake_pg_engine.dialect.name = "postgresql"
+        fake_pg_engine.connect.return_value.__enter__.return_value = MagicMock()
+        with patch.object(type(main_module.settings), "DATABASE_URL", new_callable=PropertyMock, return_value="postgresql://fake/db"), \
+             patch.object(main_module, "engine", fake_pg_engine), \
+             patch.object(main_module, "ensure_postgres_schema_migrated", side_effect=OSError("I/O error reading SQL")):
+            with self.assertRaises(OSError) as ctx_io:
+                asyncio.run(_run_lifespan())
+            self.assertIn("I/O error reading SQL", str(ctx_io.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

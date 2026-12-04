@@ -443,6 +443,11 @@ function setupPredictorEvents(container) {
     }
   });
 
+  // Qodo PR #7 Finding #6: Rastrear la generación de cada envío para que una respuesta
+  // o error de una petición anterior nunca pise el resultado ni la validación de una más reciente.
+  let activePredictionSeq = 0;
+  const originalBtnHtml = btnPredict.innerHTML;
+
   // Envío del formulario
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -450,6 +455,8 @@ function setupPredictorEvents(container) {
       form.reportValidity();
       return;
     }
+
+    const requestSeq = ++activePredictionSeq;
 
     const payload = {
       age: parseInt(form.age.value, 10),
@@ -482,11 +489,12 @@ function setupPredictorEvents(container) {
 
     // Estado cargando
     btnPredict.disabled = true;
-    const originalText = btnPredict.innerHTML;
     btnPredict.innerHTML = `<span class="spinner" aria-hidden="true"></span> Evaluando scoring...`;
 
     try {
       const resp = await apiService.predict(payload);
+      if (requestSeq !== activePredictionSeq) return;
+
       lastPredictionId = resp.prediction_id || null;
       displayPredictionResult(resp, container);
       if (lastPredictionId) {
@@ -510,6 +518,8 @@ function setupPredictorEvents(container) {
       
       window.showToast?.(`Dictamen emitido: ${resp.predicted_class}`, 'success');
     } catch (err) {
+      if (requestSeq !== activePredictionSeq) return;
+
       lastPredictionId = null;
       if (resultContentBox) resultContentBox.classList.add('hidden');
       if (resultEmptyBox) resultEmptyBox.classList.add('hidden');
@@ -522,8 +532,10 @@ function setupPredictorEvents(container) {
       }
       window.showToast?.(`Error en evaluación: ${err.message}`, 'error');
     } finally {
-      btnPredict.disabled = false;
-      btnPredict.innerHTML = originalText;
+      if (requestSeq === activePredictionSeq) {
+        btnPredict.disabled = false;
+        btnPredict.innerHTML = originalBtnHtml;
+      }
     }
   });
 }

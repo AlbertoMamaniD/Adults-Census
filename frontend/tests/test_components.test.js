@@ -222,7 +222,9 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
 
     const originalPredict = apiService.predict;
     const originalUpdateActual = apiService.updateActualClass;
+    const originalIsAuth = apiService.isAuthenticated;
     let updateCalled = false;
+    apiService.isAuthenticated = () => true;
     apiService.updateActualClass = async () => {
       updateCalled = true;
       return {};
@@ -259,7 +261,7 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
       assert.equal(resultError.classList.contains('hidden'), false);
       assert.equal(btnConfirmPos.disabled, true);
 
-      // Incluso si se intenta disparar click en validar, lastPredictionId fue limpiado y no llama al backend
+      // Incluso autenticado y disparando click en validar, lastPredictionId fue limpiado y no llama al backend
       if (btnConfirmPos.eventListeners.click) {
         await btnConfirmPos.eventListeners.click[0]();
       }
@@ -267,6 +269,110 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     } finally {
       apiService.predict = originalPredict;
       apiService.updateActualClass = originalUpdateActual;
+      apiService.isAuthenticated = originalIsAuth;
+    }
+  });
+
+  it('10. predictor no debe perder el resultado ni validación más reciente cuando un envío previo falla fuera de orden (Qodo PR #7 #6)', async () => {
+    const root = new MockElement('section', 'tab-predictor');
+    globalThis.document._registerElement(root);
+    renderPredictor('tab-predictor');
+
+    const form = root.querySelector('#prediction-form');
+    form.checkValidity = () => true;
+    form.reportValidity = () => true;
+    const fields = {
+      age: '45',
+      workclass: 'Private',
+      education_num: '13',
+      marital_status: 'Married-civ-spouse',
+      occupation: 'Exec-managerial',
+      relationship: 'Husband',
+      race: 'White',
+      sex: 'Male',
+      capital_gain: '15000',
+      capital_loss: '0',
+      hours_per_week: '50',
+      native_country: 'United-States',
+    };
+    for (const [k, v] of Object.entries(fields)) {
+      form[k] = { value: v };
+    }
+
+    const originalPredict = apiService.predict;
+    const originalUpdateActual = apiService.updateActualClass;
+    const originalIsAuth = apiService.isAuthenticated;
+    const originalGetHistory = apiService.getHistory;
+    const originalGetStats = apiService.getTrainingStats;
+    let validatedTargetId = null;
+    apiService.isAuthenticated = () => true;
+    apiService.getHistory = async () => [];
+    apiService.getTrainingStats = async () => ({
+      total_records: 0, csv_records: 0, ai_predictions: 0,
+      human_validated_predictions: 0, pending_validation_predictions: 0,
+      trainable_records: 0, trainable_positive: 0, trainable_negative: 0,
+    });
+    apiService.updateActualClass = async (id) => {
+      validatedTargetId = id;
+      return { id, actual_class: '>50K' };
+    };
+
+    let rejectFirst;
+    let resolveSecond;
+    let callCount = 0;
+    apiService.predict = () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSecond = resolve;
+      });
+    };
+
+    try {
+      // Disparar envío 1 (lento, fallará después) y envío 2 (más nuevo, tendrá éxito primero)
+      const p1 = form.eventListeners.submit[0]({ preventDefault() {} });
+      const p2 = form.eventListeners.submit[0]({ preventDefault() {} });
+
+      // Resolver primero el envío 2 (más reciente)
+      resolveSecond({
+        prediction_id: 88,
+        predicted_class: '>50K',
+        probability: 0.94,
+        threshold_applied: 0.77,
+        latency_ms: 9.1,
+        model_version: 'v_newer',
+      });
+      await p2;
+
+      // Ahora falla el envío 1 (antiguo) fuera de orden
+      rejectFirst(new Error('Timeout antiguo del envío 1'));
+      await p1;
+
+      const resultContent = root.querySelector('#result-content');
+      const resultError = root.querySelector('#result-error');
+      const validationBox = root.querySelector('#predict-validation-box');
+      const btnConfirmPos = root.querySelector('#btn-confirm-real-pos');
+      const btnPredict = root.querySelector('#btn-predict');
+
+      // El resultado del envío 2 debe seguir visible y su validación activa para el ID 88
+      assert.equal(resultContent.classList.contains('hidden'), false);
+      assert.equal(validationBox.classList.contains('hidden'), false);
+      assert.equal(resultError.classList.contains('hidden'), true);
+      assert.equal(btnConfirmPos.disabled, false);
+      assert.equal(btnPredict.disabled, false);
+
+      await btnConfirmPos.eventListeners.click[0]();
+      assert.equal(validatedTargetId, 88);
+    } finally {
+      apiService.predict = originalPredict;
+      apiService.updateActualClass = originalUpdateActual;
+      apiService.isAuthenticated = originalIsAuth;
+      apiService.getHistory = originalGetHistory;
+      apiService.getTrainingStats = originalGetStats;
     }
   });
 });
