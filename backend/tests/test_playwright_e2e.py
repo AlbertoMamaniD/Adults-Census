@@ -81,8 +81,8 @@ def run_playwright_e2e():
     ]:
         shutil.copyfile(ARTIFACTS_SRC / fn, tmp_dir / fn)
 
-    backend_port = 8000
-    frontend_port = 3000
+    backend_port = 8011
+    frontend_port = 3011
     data_files_before = sorted(p.name for p in DATA_DIR.iterdir())
 
     env = os.environ.copy()
@@ -121,12 +121,13 @@ def run_playwright_e2e():
     try:
         wait_for_http(f"http://127.0.0.1:{backend_port}/health", timeout_s=30)
         wait_for_http(f"http://127.0.0.1:{frontend_port}/public/index.html", timeout_s=10)
-        print("[OK] Backend (8000) y Frontend (3000) arriba.")
+        print(f"[OK] Backend ({backend_port}) y Frontend ({frontend_port}) arriba.")
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             context = browser.new_context(viewport={"width": 1440, "height": 900})
             page = context.new_page()
+            page.add_init_script(f"window.API_BASE_URL = 'http://127.0.0.1:{backend_port}';")
 
             page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
             page.on("pageerror", lambda err: page_errors.append(str(err)))
@@ -240,6 +241,7 @@ def run_playwright_e2e():
                 "() => (document.querySelector('#detail-real-result')?.textContent || '').includes('24')",
                 timeout=8000,
             )
+            page.screenshot(path=str(SCREENSHOTS_DIR / "3b_modal_expediente_12_datos.png"), full_page=True)
             page.click("#btn-close-detail-modal")
             page.wait_for_selector("#prediction-detail-modal", state="hidden", timeout=5000)
             page.wait_for_function(
