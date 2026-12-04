@@ -103,9 +103,12 @@ CREATE INDEX IF NOT EXISTS idx_predictions_model_version ON predictions (model_v
 -- Optimización de filtrado por origen (prediction vs csv_upload)
 CREATE INDEX IF NOT EXISTS idx_predictions_source ON predictions (source);
 
--- Optimización de búsqueda y ordenamiento por fecha de validación (ventana acotada)
+-- Optimización de búsqueda y ordenamiento por fecha efectiva de validación (ventana acotada sin sort)
 CREATE INDEX IF NOT EXISTS idx_predictions_actual_class_not_null ON predictions (id) WHERE actual_class IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_predictions_validated_at_desc ON predictions (validated_at DESC, id DESC) WHERE actual_class IS NOT NULL;
+DROP INDEX IF EXISTS idx_predictions_validated_at_desc;
+CREATE INDEX IF NOT EXISTS idx_predictions_effective_validated_desc
+    ON predictions (COALESCE(validated_at, created_at) DESC, id DESC)
+    WHERE actual_class IS NOT NULL;
 
 -- Optimización de deduplicación por hash SHA-256
 CREATE INDEX IF NOT EXISTS idx_predictions_row_hash ON predictions (row_hash) WHERE row_hash IS NOT NULL;

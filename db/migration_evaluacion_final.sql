@@ -45,10 +45,13 @@ BEGIN
     END IF;
 END $$;
 
--- 4. Índices de alto rendimiento en predictions
+-- 4. Índices de alto rendimiento en predictions (reemplazar índice previo por índice de expresión exacto)
 CREATE INDEX IF NOT EXISTS idx_predictions_source ON predictions (source);
 CREATE INDEX IF NOT EXISTS idx_predictions_actual_class_not_null ON predictions (id) WHERE actual_class IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_predictions_validated_at_desc ON predictions (validated_at DESC, id DESC) WHERE actual_class IS NOT NULL;
+DROP INDEX IF EXISTS idx_predictions_validated_at_desc;
+CREATE INDEX IF NOT EXISTS idx_predictions_effective_validated_desc
+    ON predictions (COALESCE(validated_at, created_at) DESC, id DESC)
+    WHERE actual_class IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_predictions_row_hash ON predictions (row_hash) WHERE row_hash IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_predictions_csv_row_hash ON predictions (row_hash) WHERE source = 'csv_upload' AND row_hash IS NOT NULL;
 

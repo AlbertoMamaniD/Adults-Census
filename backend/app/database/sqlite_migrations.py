@@ -70,8 +70,10 @@ def upgrade_sqlite_schema(engine: Engine) -> None:
 
                     actual_class_expr = "actual_class" if "actual_class" in col_map else "NULL"
                     actual_usd_expr = "actual_income_usd" if "actual_income_usd" in col_map else "NULL"
-                    if "validated_at" in col_map:
+                    if "validated_at" in col_map and "actual_class" in col_map:
                         validated_at_expr = "COALESCE(validated_at, CASE WHEN actual_class IS NOT NULL THEN created_at ELSE NULL END)"
+                    elif "validated_at" in col_map:
+                        validated_at_expr = "validated_at"
                     elif "actual_class" in col_map:
                         validated_at_expr = "CASE WHEN actual_class IS NOT NULL THEN created_at ELSE NULL END"
                     else:
@@ -120,10 +122,12 @@ def upgrade_sqlite_schema(engine: Engine) -> None:
                     "ON predictions (id) WHERE actual_class IS NOT NULL"
                 )
             )
+            conn.execute(text("DROP INDEX IF EXISTS idx_predictions_validated_at_desc"))
             conn.execute(
                 text(
-                    "CREATE INDEX IF NOT EXISTS idx_predictions_validated_at_desc "
-                    "ON predictions (validated_at, id) WHERE actual_class IS NOT NULL"
+                    "CREATE INDEX IF NOT EXISTS idx_predictions_effective_validated_desc "
+                    "ON predictions (COALESCE(validated_at, created_at) DESC, id DESC) "
+                    "WHERE actual_class IS NOT NULL"
                 )
             )
             conn.execute(

@@ -1216,6 +1216,57 @@ class TestRobustBackendAPI(unittest.TestCase):
                 """))
                 td_cnt = conn.execute(text("SELECT count(*) FROM training_datasets")).scalar()
                 self.assertEqual(td_cnt, 2)
+
+                # 4. Qodo #6: Verificar con EXPLAIN QUERY PLAN que el índice de expresión suministra el orden sin TEMP B-TREE
+                plan_rows = conn.execute(
+                    text(
+                        "EXPLAIN QUERY PLAN "
+                        "SELECT input_data, actual_class, source FROM predictions "
+                        "WHERE actual_class IS NOT NULL "
+                        "ORDER BY COALESCE(validated_at, created_at) DESC, id DESC LIMIT 200001"
+                    )
+                ).fetchall()
+                plan_text = " ".join(str(r) for r in plan_rows).upper()
+                self.assertIn("IDX_PREDICTIONS_EFFECTIVE_VALIDATED_DESC", plan_text)
+                self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan_text)
+
+            # 5. Qodo #5: Verificar actualización parcial con validated_at presente pero SIN actual_class
+            partial_db_path = Path(settings.ARTIFACTS_DIR) / "partial_upgrade_test.db"
+            partial_engine = create_engine(
+                f"sqlite:///{partial_db_path.as_posix()}",
+                connect_args={"check_same_thread": False},
+            )
+            try:
+                with partial_engine.begin() as conn:
+                    conn.execute(text("""
+                        CREATE TABLE predictions (
+                            id INTEGER PRIMARY KEY,
+                            created_at DATETIME NOT NULL,
+                            model_version VARCHAR(40) NOT NULL,
+                            input_data JSON NOT NULL,
+                            predicted_class VARCHAR(10) NOT NULL,
+                            validated_at DATETIME NULL,
+                            probability FLOAT NOT NULL,
+                            latency_ms FLOAT NOT NULL
+                        )
+                    """))
+                    conn.execute(text("""
+                        INSERT INTO predictions (id, created_at, model_version, input_data, predicted_class, validated_at, probability, latency_ms)
+                        VALUES (1, '2026-11-17 00:00:00', 'v20261117002816', '{"age": 41}', '>50K', '2026-11-18 12:00:00', 0.88, 9.5)
+                    """))
+                upgrade_sqlite_schema(partial_engine)
+                with partial_engine.begin() as conn:
+                    prow = conn.execute(
+                        text("SELECT id, actual_class, validated_at, source FROM predictions WHERE id = 1")
+                    ).fetchone()
+                    self.assertEqual(prow[0], 1)
+                    self.assertIsNone(prow[1])
+                    self.assertEqual(str(prow[2]), "2026-11-18 12:00:00")
+                    self.assertEqual(prow[3], "prediction")
+            finally:
+                partial_engine.dispose()
+                if partial_db_path.exists():
+                    partial_db_path.unlink()
         finally:
             legacy_engine.dispose()
             if legacy_db_path.exists():

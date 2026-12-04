@@ -10,6 +10,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -86,9 +87,9 @@ class Prediction(Base):
             sqlite_where=text("actual_class IS NOT NULL"),
         ),
         Index(
-            "idx_predictions_validated_at_desc",
-            "validated_at",
-            "id",
+            "idx_predictions_effective_validated_desc",
+            func.coalesce(validated_at, created_at).desc(),
+            id.desc(),
             postgresql_where=text("actual_class IS NOT NULL"),
             sqlite_where=text("actual_class IS NOT NULL"),
         ),
