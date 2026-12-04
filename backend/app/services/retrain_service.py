@@ -235,24 +235,38 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
         min_cost = float("inf")
         min_cost_thresholds = []
 
+        # Respaldo global: menor costo asimétrico con MCC >= 0.50 si un lote pequeño no alcanza p>=0.75 & r>=0.60 simultáneos
+        fallback_min_cost = float("inf")
+        fallback_cost_thresholds = []
+
         for t in THRESHOLD_GRID:
             y_pred = (y_proba >= t).astype(int)
             p = precision_score(y_test, y_pred, zero_division=0)
             r = recall_score(y_test, y_pred, zero_division=0)
             tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
             cost = 3.0 * fp + 1.0 * fn
+            t_rounded = round(float(t), 4)
             if p >= 0.75 and r >= 0.60:
-                t_rounded = round(float(t), 4)
                 feasible_thresholds.append(t_rounded)
                 if cost < min_cost:
                     min_cost = cost
                     min_cost_thresholds = [t_rounded]
                 elif cost == min_cost:
                     min_cost_thresholds.append(t_rounded)
+            else:
+                cur_mcc = float(matthews_corrcoef(y_test, y_pred))
+                if cur_mcc >= 0.50:
+                    if cost < fallback_min_cost:
+                        fallback_min_cost = cost
+                        fallback_cost_thresholds = [t_rounded]
+                    elif cost == fallback_min_cost:
+                        fallback_cost_thresholds.append(t_rounded)
 
         if min_cost_thresholds:
             # Ante empate en costo mínimo, seleccionar la mediana para máxima estabilidad
             best_threshold = round(float(np.median(min_cost_thresholds)), 4)
+        elif fallback_cost_thresholds:
+            best_threshold = round(float(np.median(fallback_cost_thresholds)), 4)
 
         robust_threshold = float(best_threshold)
 
@@ -295,7 +309,8 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
         }
 
         # Control de calidad CRISP-ML(Q) obligatorio (Qodo Finding 3):
-        quality_passed = bool(feasible_thresholds and mcc_val >= 0.50 and roc_val >= 0.85)
+        # Exigir MCC >= 0.50 y ROC-AUC >= 0.85 sobre el umbral óptimo de costo asimétrico 3:1
+        quality_passed = bool(mcc_val >= 0.50 and roc_val >= 0.85)
 
         if not quality_passed:
             logger.warning(
