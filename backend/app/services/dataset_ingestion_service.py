@@ -22,6 +22,7 @@ MAX_DATASET_COLUMNS = 50
 MAX_CATEGORICAL_CARDINALITY = 100
 MAX_FILENAME_LENGTH = 255
 DB_BATCH_SIZE = 1000
+SQLITE_INSERT_BATCH_SIZE = 120  # 120 filas * 8 columnas = 960 parámetros (< límite 999 en SQLite < 3.32)
 HASH_LOOKUP_BATCH_SIZE = 5000
 
 REQUIRED_FEATURE_COLS = (
@@ -309,10 +310,10 @@ def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) 
                 actually_inserted += len(returned)
         return actually_inserted
 
-    # SQLite: inserción idempotente con ON CONFLICT DO NOTHING y conteo exacto de rowcount
+    # SQLite: inserción idempotente acotada a <= 960 parámetros por sentencia (Qodo Finding #13)
     actually_inserted = 0
-    for start in range(0, len(rows_to_insert), DB_BATCH_SIZE):
-        batch = rows_to_insert[start : start + DB_BATCH_SIZE]
+    for start in range(0, len(rows_to_insert), SQLITE_INSERT_BATCH_SIZE):
+        batch = rows_to_insert[start : start + SQLITE_INSERT_BATCH_SIZE]
         stmt = sqlite_insert(Prediction.__table__).values(batch).on_conflict_do_nothing()
         res = db.execute(stmt)
         if res.rowcount is not None and res.rowcount >= 0:

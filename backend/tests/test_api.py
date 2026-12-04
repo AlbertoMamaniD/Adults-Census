@@ -1357,6 +1357,75 @@ class TestRobustBackendAPI(unittest.TestCase):
             )
         self.assertEqual(r_up.status_code, 409)
 
+    def test_33_manifest_race_during_load_and_bounded_retrain_window(self):
+        """Qodo Follow-up #1 y #4: No cachear mtime nuevo si el manifiesto cambia durante carga y acotar retrain sin bloquearlo."""
+        from unittest.mock import patch
+        import joblib
+        from app.services import retrain_service as rs
+
+        models = [m for m in self.client.get("/api/v1/models").json() if m["can_activate"]]
+        self.assertGreaterEqual(len(models), 2)
+        v_old = min(models, key=lambda m: m["model_version"])
+        v_new = max(models, key=lambda m: m["model_version"])
+
+        manifest_path = settings.ARTIFACTS_DIR / "active_version.json"
+        orig_bytes = manifest_path.read_bytes()
+        orig_ver = ml_service.model_version
+        orig_joblib_load = joblib.load
+        bumped = {"done": False}
+
+        try:
+            # Preparar manifiesto apuntando a v_old
+            manifest_path.write_text(
+                json.dumps({
+                    "model_version": v_old["model_version"],
+                    "model_file": f"model_{v_old['model_version']}.joblib",
+                    "metadata_file": f"metadata_{v_old['model_version']}.json",
+                    "threshold": v_old["threshold"],
+                }),
+                encoding="utf-8",
+            )
+
+            # Simular que OTRO worker publica v_new JUSTO mientras joblib.load está leyendo v_old
+            def racing_load(path, *args, **kwargs):
+                res = orig_joblib_load(path, *args, **kwargs)
+                if not bumped["done"] and v_old["model_version"] in str(path):
+                    bumped["done"] = True
+                    manifest_path.write_text(
+                        json.dumps({
+                            "model_version": v_new["model_version"],
+                            "model_file": f"model_{v_new['model_version']}.joblib",
+                            "metadata_file": f"metadata_{v_new['model_version']}.json",
+                            "threshold": v_new["threshold"],
+                        }),
+                        encoding="utf-8",
+                    )
+                    st = os.stat(manifest_path)
+                    os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+                return res
+
+            with patch.object(joblib, "load", side_effect=racing_load):
+                ml_service.load_active_model(target_version=v_old["model_version"], raise_on_missing=True)
+
+            # El mtime nuevo NO debió haberse cacheado junto al snapshot viejo
+            self.assertIsNone(ml_service._manifest_mtime_ns)
+            # La siguiente sincronización debe detectar y cargar v_new inmediatamente
+            synced = ml_service.sync_active_model_if_changed()
+            self.assertTrue(synced)
+            self.assertEqual(ml_service.model_version, v_new["model_version"])
+        finally:
+            manifest_path.write_bytes(orig_bytes)
+            st = os.stat(manifest_path)
+            os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 20_000_000))
+            ml_service.load_active_model(target_version=orig_ver, raise_on_missing=False)
+
+        # Qodo Follow-up #4: Si la BD excede MAX_TOTAL_VALIDATED_ROWS, carga las N más recientes sin lanzar error
+        with patch.object(rs, "MAX_TOTAL_VALIDATED_ROWS", 25):
+            df_capped, target_capped, n_used, _, _ = rs._load_validated_training_dataframe_from_db()
+            self.assertEqual(n_used, 25)
+            self.assertEqual(len(df_capped), 25)
+            self.assertEqual(len(target_capped), 25)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ class MLService:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
         self._snapshot: Optional[ModelSnapshot] = None
         self.requested_version: Optional[str] = None
         self._manifest_mtime_ns: Optional[int] = None
@@ -84,10 +85,30 @@ class MLService:
                     is_fallback=value,
                 )
 
-    def load_active_model(self, target_version: Optional[str] = None, raise_on_missing: bool = False) -> None:
+    def load_active_model(
+        self,
+        target_version: Optional[str] = None,
+        raise_on_missing: bool = False,
+        expected_manifest_mtime_ns: Optional[int] = None,
+        expected_manifest_version: Optional[str] = None,
+    ) -> None:
         """Carga en memoria el artefacto binario y los metadatos desde un par atómico inmutable verificado (Qodo Finding 10)."""
         self.requested_version = target_version
         active_version_file = settings.ARTIFACTS_DIR / "active_version.json"
+
+        # Qodo Finding #1 (follow-up): Capturar (mtime, version) del manifiesto ANTES de cargar
+        # para no cachear nunca el mtime de un manifiesto más nuevo publicado durante la carga.
+        pre_manifest_mtime_ns = expected_manifest_mtime_ns
+        pre_manifest_version = expected_manifest_version
+        if pre_manifest_mtime_ns is None or pre_manifest_version is None:
+            try:
+                if active_version_file.exists():
+                    pre_manifest_mtime_ns = os.stat(active_version_file).st_mtime_ns
+                    with open(active_version_file, "r", encoding="utf-8") as mf:
+                        pre_manifest_version = json.load(mf).get("model_version")
+            except Exception:
+                pre_manifest_mtime_ns = None
+                pre_manifest_version = None
 
         def _try_load_pair(m_cand: Path, meta_cand: Path) -> Optional[Tuple[Any, Dict[str, Any]]]:
             # Ambos archivos deben existir simultáneamente como un par íntegro verificado
@@ -163,14 +184,30 @@ class MLService:
             is_fallback=is_fallback,
         )
 
+        # Verificar después de la carga si active_version.json sigue intacto y coincide con `version`
+        post_manifest_mtime_ns: Optional[int] = None
+        try:
+            if active_version_file.exists():
+                post_manifest_mtime_ns = os.stat(active_version_file).st_mtime_ns
+        except OSError:
+            post_manifest_mtime_ns = None
+
+        manifest_matches_loaded = (
+            not is_fallback
+            and pre_manifest_mtime_ns is not None
+            and post_manifest_mtime_ns == pre_manifest_mtime_ns
+            and pre_manifest_version == version
+        )
+
         with self._lock:
             self._snapshot = new_snapshot
-            try:
-                if active_version_file.exists():
-                    self._manifest_mtime_ns = os.stat(active_version_file).st_mtime_ns
-                    self._manifest_version = version
-            except OSError:
-                pass
+            if manifest_matches_loaded:
+                self._manifest_mtime_ns = pre_manifest_mtime_ns
+                self._manifest_version = version
+            else:
+                # Dejar mtime sin cachear si otro worker publicó un manifiesto nuevo durante la carga
+                self._manifest_mtime_ns = None
+                self._manifest_version = None
 
         logger.info(
             f"Metadatos y modelo publicados atómicamente. Versión: {version}, Umbral Calibrado: {threshold:.4f} "
@@ -179,45 +216,72 @@ class MLService:
 
     def sync_active_model_if_changed(self) -> bool:
         """
-        Sincronización multi-worker (Qodo Finding #1):
-        Inspecciona con costo O(1) (stat) el manifiesto compartido `active_version.json`.
-        Si otro worker publicó o alternó el modelo activo, recarga la instantánea atómicamente
-        antes de atender inferencias o consultas de métricas.
+        Sincronización multi-worker segura frente a publicaciones concurrentes (Qodo Finding #1):
+        - Ruta rápida O(1) con stat(active_version.json).
+        - Ruta lenta serializada con `_sync_lock` para evitar instalaciones de snapshots fuera de orden
+          y detectar cambios del manifiesto ocurridos durante la carga (reintentando automáticamente).
         """
         active_version_file = settings.ARTIFACTS_DIR / "active_version.json"
         try:
-            st = os.stat(active_version_file)
+            fast_mtime_ns = os.stat(active_version_file).st_mtime_ns
         except OSError:
             return False
 
-        mtime_ns = st.st_mtime_ns
         snap = self._snapshot
-        if snap is not None and self._manifest_mtime_ns == mtime_ns:
+        if snap is not None and self._manifest_mtime_ns == fast_mtime_ns:
             return False
 
-        try:
-            with open(active_version_file, "r", encoding="utf-8") as f:
-                manifest = json.load(f)
-            manifest_version = manifest.get("model_version")
-        except Exception as exc:
-            logger.warning(f"No se pudo leer active_version.json durante sincronización multi-worker: {exc}")
-            return False
+        reloaded_any = False
+        with self._sync_lock:
+            for _ in range(3):
+                try:
+                    observed_mtime_ns = os.stat(active_version_file).st_mtime_ns
+                except OSError:
+                    return reloaded_any
 
-        if not manifest_version:
-            return False
+                snap = self._snapshot
+                if snap is not None and self._manifest_mtime_ns == observed_mtime_ns:
+                    return reloaded_any
 
-        if snap is not None and snap.model_version == manifest_version and not snap.is_fallback:
-            with self._lock:
-                self._manifest_mtime_ns = mtime_ns
-                self._manifest_version = manifest_version
-            return False
+                try:
+                    with open(active_version_file, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
+                    manifest_version = manifest.get("model_version")
+                    after_read_mtime_ns = os.stat(active_version_file).st_mtime_ns
+                except Exception as exc:
+                    logger.warning(f"No se pudo leer active_version.json durante sincronización multi-worker: {exc}")
+                    return reloaded_any
 
-        logger.info(
-            f"Detectado cambio de versión activa publicado por otro worker "
-            f"('{snap.model_version if snap else None}' → '{manifest_version}'). Recargando instantánea..."
-        )
-        self.load_active_model(target_version=manifest_version, raise_on_missing=False)
-        return True
+                # Si el manifiesto cambió mientras lo leíamos, reintentar para leer la versión consistente
+                if after_read_mtime_ns != observed_mtime_ns:
+                    continue
+
+                if not manifest_version:
+                    return reloaded_any
+
+                if snap is not None and snap.model_version == manifest_version and not snap.is_fallback:
+                    with self._lock:
+                        self._manifest_mtime_ns = observed_mtime_ns
+                        self._manifest_version = manifest_version
+                    return reloaded_any
+
+                logger.info(
+                    f"Detectado cambio de versión activa publicado por otro worker "
+                    f"('{snap.model_version if snap else None}' → '{manifest_version}'). Recargando instantánea..."
+                )
+                self.load_active_model(
+                    target_version=manifest_version,
+                    raise_on_missing=False,
+                    expected_manifest_mtime_ns=observed_mtime_ns,
+                    expected_manifest_version=manifest_version,
+                )
+                reloaded_any = True
+
+                # Si el manifiesto no cambió durante la carga, terminamos sincronizados; si cambió, reintentar
+                if self._manifest_mtime_ns == observed_mtime_ns:
+                    return True
+
+        return reloaded_any
 
     def predict(self, input_data: PredictionInput, db: Optional[Session] = None) -> PredictionResponse:
         """Ejecuta inferencia en tiempo real leyendo una instantánea inmutable consistente (Qodo Finding 13)."""

@@ -110,10 +110,11 @@ def _load_validated_training_dataframe_from_db():
         )
 
     if len(rows) > MAX_TOTAL_VALIDATED_ROWS:
-        raise ValueError(
-            f"La base de datos supera el presupuesto máximo de entrenamiento en memoria "
-            f"({MAX_TOTAL_VALIDATED_ROWS:,} registros validados). Archive lotes antiguos antes de reentrenar."
+        logger.warning(
+            f"La base de datos supera el presupuesto en memoria ({MAX_TOTAL_VALIDATED_ROWS:,} registros validados). "
+            f"Se entrenará utilizando los {MAX_TOTAL_VALIDATED_ROWS:,} registros validados más recientes."
         )
+        rows = rows[:MAX_TOTAL_VALIDATED_ROWS]
 
     if not rows:
         raise ValueError(
