@@ -4,9 +4,12 @@ import io
 import json
 import logging
 import math
-from typing import Any, Dict, List, Optional, Set, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from fastapi import HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.database.models import Prediction, TrainingDataset
@@ -14,8 +17,10 @@ from app.database.models import Prediction, TrainingDataset
 logger = logging.getLogger("dataset_ingestion_service")
 
 MAX_DATASET_ROWS = 100_000
+MAX_TOTAL_VALIDATED_ROWS = 200_000
 MAX_DATASET_COLUMNS = 50
 MAX_CATEGORICAL_CARDINALITY = 100
+MAX_FILENAME_LENGTH = 255
 DB_BATCH_SIZE = 1000
 HASH_LOOKUP_BATCH_SIZE = 5000
 
@@ -74,12 +79,13 @@ def normalize_target_label(raw_value: Any) -> Optional[str]:
     return None
 
 
-def _decode_csv_bytes(csv_bytes: bytes) -> str:
-    """Decodifica CSV tolerando UTF-8 con/sin BOM y codificación Windows/Latin-1 (Excel Latam)."""
+def _decode_csv_bytes(csv_bytes: Union[bytes, bytearray, memoryview]) -> str:
+    """Decodifica CSV tolerando UTF-8 con/sin BOM y codificación Windows/Latin-1 sin duplicar buffers."""
+    raw = bytes(csv_bytes) if isinstance(csv_bytes, memoryview) else csv_bytes
     try:
-        return csv_bytes.decode("utf-8-sig")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return csv_bytes.decode("latin-1")
+        return raw.decode("latin-1")
 
 
 def _detect_delimiter(header_line: str) -> str:
@@ -252,14 +258,16 @@ def validate_csv_row(
     return normalized, actual_class, None
 
 
-def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) -> None:
+def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) -> int:
     """
-    Inserción masiva de alto rendimiento:
-      - En PostgreSQL/Supabase usa psycopg2.extras.execute_values (multi-row INSERT de 1000 filas por paquete).
-      - En SQLite usa bulk_insert_mappings por lotes.
+    Inserción masiva autoritativa (Qodo Finding #11):
+      - En PostgreSQL/Supabase usa `psycopg2.extras.execute_values(..., fetch=True)` con
+        `ON CONFLICT (...) DO NOTHING RETURNING id` para devolver el conteo exacto de filas insertadas.
+      - En SQLite usa `INSERT ... ON CONFLICT DO NOTHING` por lotes y cuenta exactamente
+        las filas efectivamente agregadas (sin fallar por colisiones de unicidad concurrentes).
     """
     if not rows_to_insert:
-        return
+        return 0
 
     dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
     if dialect_name == "postgresql":
@@ -270,7 +278,8 @@ def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) 
             "INSERT INTO predictions "
             "(model_version, input_data, predicted_class, actual_class, probability, latency_ms, source, row_hash) "
             "VALUES %s "
-            "ON CONFLICT (row_hash) WHERE source = 'csv_upload' AND row_hash IS NOT NULL DO NOTHING"
+            "ON CONFLICT (row_hash) WHERE source = 'csv_upload' AND row_hash IS NOT NULL DO NOTHING "
+            "RETURNING id"
         )
         tuples = [
             (
@@ -285,30 +294,55 @@ def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) 
             )
             for r in rows_to_insert
         ]
+        actually_inserted = 0
         with raw_conn.cursor() as cur:
-            execute_values(
-                cur,
-                sql,
-                tuples,
-                template="(%s, %s::jsonb, %s, %s, %s, %s, %s, %s)",
-                page_size=DB_BATCH_SIZE,
-            )
-    else:
-        for start in range(0, len(rows_to_insert), DB_BATCH_SIZE):
-            batch = rows_to_insert[start : start + DB_BATCH_SIZE]
-            db.bulk_insert_mappings(Prediction, batch)
+            for start in range(0, len(tuples), DB_BATCH_SIZE):
+                chunk = tuples[start : start + DB_BATCH_SIZE]
+                returned = execute_values(
+                    cur,
+                    sql,
+                    chunk,
+                    template="(%s, %s::jsonb, %s, %s, %s, %s, %s, %s)",
+                    page_size=DB_BATCH_SIZE,
+                    fetch=True,
+                )
+                actually_inserted += len(returned)
+        return actually_inserted
+
+    # SQLite: inserción idempotente con ON CONFLICT DO NOTHING y conteo exacto de rowcount
+    actually_inserted = 0
+    for start in range(0, len(rows_to_insert), DB_BATCH_SIZE):
+        batch = rows_to_insert[start : start + DB_BATCH_SIZE]
+        stmt = sqlite_insert(Prediction.__table__).values(batch).on_conflict_do_nothing()
+        res = db.execute(stmt)
+        if res.rowcount is not None and res.rowcount >= 0:
+            actually_inserted += int(res.rowcount)
+    return actually_inserted
 
 
-def ingest_csv_bytes_to_db(csv_bytes: bytes, filename: str, db: Session) -> Dict[str, Any]:
+def ingest_csv_bytes_to_db(csv_bytes: Union[bytes, bytearray], filename: str, db: Session) -> Dict[str, Any]:
     """
     Lee un CSV completamente en memoria (sin almacenar archivos en disco):
       - Tolera UTF-8 BOM, Latin-1 y separadores ',' / ';' (Excel en español) / tabulador.
+      - Rechaza cabeceras duplicadas o equivalentes tras normalización (Qodo Finding #4).
+      - Valida longitud de nombre de archivo y cuota global de filas entrenables (Qodo Findings #5 y #6).
       - Valida fila por fila: filas con columnas extra/faltantes o datos inválidos se cuentan
         como inválidas SIN abortar el resto del lote.
-      - Compara cada fila válida contra la base de datos por row_hash para evitar duplicados.
-      - Inserta únicamente las filas válidas nuevas en la tabla `predictions` con:
-        predicted_class = None, actual_class = etiqueta REAL, source = 'csv_upload'.
+      - Compara cada fila válida contra la base de datos por row_hash y usa inserción autoritativa
+        para evitar sobreconteos ante subidas concurrentes entre workers (Qodo Finding #11).
     """
+    clean_filename = Path(filename or "").name.strip()
+    if not clean_filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Nombre de archivo inválido.",
+        )
+    if len(clean_filename) > MAX_FILENAME_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"El nombre del archivo supera el máximo permitido de {MAX_FILENAME_LENGTH} caracteres.",
+        )
+
     if not csv_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -352,7 +386,32 @@ def ingest_csv_bytes_to_db(csv_bytes: bytes, filename: str, db: Session) -> Dict
             detail=f"El dataset contiene {num_header_cols} columnas, superando el límite máximo permitido de {MAX_DATASET_COLUMNS}.",
         )
 
-    norm_col_map = {normalize_column_name(c): c for c in raw_headers}
+    # Validación estricta de unicidad de cabeceras brutas y normalizadas (Qodo Finding #4)
+    seen_raw_headers: Set[str] = set()
+    duplicate_headers: List[str] = []
+    norm_col_map: Dict[str, str] = {}
+    for raw_col in raw_headers:
+        raw_trimmed = str(raw_col).lstrip("\ufeff").strip()
+        norm_name = normalize_column_name(raw_col)
+        if not norm_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El archivo CSV contiene una columna con cabecera vacía.",
+            )
+        if raw_trimmed in seen_raw_headers or norm_name in norm_col_map:
+            duplicate_headers.append(f"'{raw_trimmed}' -> '{norm_name}'")
+        else:
+            seen_raw_headers.add(raw_trimmed)
+            norm_col_map[norm_name] = raw_col
+
+    if duplicate_headers:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "El archivo CSV contiene columnas duplicadas o equivalentes tras normalización: "
+                f"{', '.join(duplicate_headers)}."
+            ),
+        )
     missing_features = set(REQUIRED_FEATURE_COLS) - set(norm_col_map.keys())
     if missing_features:
         raise HTTPException(
@@ -436,10 +495,14 @@ def ingest_csv_bytes_to_db(csv_bytes: bytes, filename: str, db: Session) -> Dict
             )
 
     # 2. Comparar hashes candidatos contra todas las filas existentes en la base de datos
+    # En PostgreSQL serializar la ventana lookup->insert entre workers con advisory lock (Qodo Finding #11)
+    dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
+    if dialect_name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(742199)"))
+
     existing_hashes: Set[str] = set()
     candidate_hashes = [c[0] for c in candidates]
     # En SQLite el límite de parámetros es 999; en PostgreSQL soporta lotes de 5000 para reducir roundtrips de red
-    dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
     lookup_batch = HASH_LOOKUP_BATCH_SIZE if dialect_name == "postgresql" else 500
     for start in range(0, len(candidate_hashes), lookup_batch):
         batch_hashes = candidate_hashes[start : start + lookup_batch]
@@ -470,14 +533,26 @@ def ingest_csv_bytes_to_db(csv_bytes: bytes, filename: str, db: Session) -> Dict
             }
         )
 
-    inserted_rows = len(rows_to_insert)
+    # Cuota global de registros validados en BD para acotar memoria de entrenamiento (Qodo Finding #5)
+    current_trainable_count = db.query(Prediction).filter(Prediction.actual_class.isnot(None)).count()
+    if current_trainable_count + len(rows_to_insert) > MAX_TOTAL_VALIDATED_ROWS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"La carga excede la cuota global máxima de {MAX_TOTAL_VALIDATED_ROWS:,} registros validados en BD "
+                f"(actuales: {current_trainable_count:,}, nuevos en lote: {len(rows_to_insert):,})."
+            ),
+        )
 
-    # 3. Inserción masiva optimizada en la tabla predictions (cero archivos en disco)
+    # 3. Inserción masiva autoritativa en la tabla predictions (cero archivos en disco)
     try:
-        _bulk_insert_predictions(db, rows_to_insert)
+        actually_inserted = _bulk_insert_predictions(db, rows_to_insert)
+        skipped_on_conflict = max(0, len(rows_to_insert) - actually_inserted)
+        inserted_rows = actually_inserted
+        duplicate_rows += skipped_on_conflict
 
         db_record = TrainingDataset(
-            filename=filename,
+            filename=clean_filename,
             row_count=inserted_rows,
             total_rows=total_rows,
             inserted_rows=inserted_rows,
@@ -490,12 +565,12 @@ def ingest_csv_bytes_to_db(csv_bytes: bytes, filename: str, db: Session) -> Dict
         db.add(db_record)
         db.commit()
         db.refresh(db_record)
-    except Exception as exc:
+    except Exception:
         db.rollback()
-        logger.error(f"Error al persistir carga CSV en la base de datos: {exc}")
+        logger.exception("Error interno al persistir carga CSV '%s' en la base de datos.", clean_filename)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error al almacenar los registros en la base de datos: {str(exc)}",
+            detail="Error interno al almacenar los registros en la base de datos. Consulte los registros de auditoría del servidor.",
         )
 
     total_db_rows = db.query(Prediction).count()
@@ -508,11 +583,11 @@ def ingest_csv_bytes_to_db(csv_bytes: bytes, filename: str, db: Session) -> Dict
         f"{invalid_rows} filas eran inválidas."
     )
 
-    logger.info(f"Ingesta CSV '{filename}' completada -> {message} (Total BD: {total_db_rows}, Entrenables: {trainable_db_rows})")
+    logger.info(f"Ingesta CSV '{clean_filename}' completada -> {message} (Total BD: {total_db_rows}, Entrenables: {trainable_db_rows})")
 
     return {
         "status": "success",
-        "filename": filename,
+        "filename": clean_filename,
         "dataset_id": db_record.id,
         "total_rows": total_rows,
         "rows_ingested": inserted_rows,

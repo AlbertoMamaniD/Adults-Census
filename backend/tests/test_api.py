@@ -1103,6 +1103,260 @@ class TestRobustBackendAPI(unittest.TestCase):
         metrics_back = self.client.get("/api/v1/metrics").json()
         self.assertEqual(metrics_back["model_version"], current_serving["model_version"])
 
+    def test_27_multi_worker_sync_reloads_when_manifest_changes(self):
+        """Qodo Finding #1: Verifica que un worker sincronice automáticamente su snapshot cuando otro worker actualiza active_version.json."""
+        models = [m for m in self.client.get("/api/v1/models").json() if m["can_activate"]]
+        self.assertGreaterEqual(len(models), 2)
+        current = next(m for m in models if m["is_serving"])
+        other = next(m for m in models if not m["is_serving"])
+
+        # Simular que OTRO worker actualizó active_version.json en disco sin recargar nuestro ml_service local
+        manifest_path = settings.ARTIFACTS_DIR / "active_version.json"
+        orig_bytes = manifest_path.read_bytes()
+        try:
+            new_manifest = {
+                "model_version": other["model_version"],
+                "model_file": f"model_{other['model_version']}.joblib",
+                "metadata_file": f"metadata_{other['model_version']}.json",
+                "threshold": other["threshold"],
+                "published_at": "2026-12-04T23:59:59+00:00",
+            }
+            manifest_path.write_text(json.dumps(new_manifest), encoding="utf-8")
+            # Forzar mtime distinto para independencia de resolución del filesystem
+            st = os.stat(manifest_path)
+            os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+
+            # Al consultar /metrics o /predict, este worker debe sincronizar automáticamente a `other`
+            m_after = self.client.get("/api/v1/metrics").json()
+            self.assertEqual(m_after["model_version"], other["model_version"])
+            self.assertEqual(ml_service.model_version, other["model_version"])
+        finally:
+            manifest_path.write_bytes(orig_bytes)
+            st = os.stat(manifest_path)
+            os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+            ml_service.load_active_model(target_version=current["model_version"], raise_on_missing=False)
+
+    def test_28_sqlite_legacy_schema_upgrade_preserves_data(self):
+        """Qodo Finding #2: Verifica migración idempotente de una BD SQLite heredada preservando filas existentes."""
+        from sqlalchemy import create_engine
+        from app.database.sqlite_migrations import upgrade_sqlite_schema
+
+        legacy_db_path = Path(settings.ARTIFACTS_DIR) / "legacy_upgrade_test.db"
+        legacy_engine = create_engine(
+            f"sqlite:///{legacy_db_path.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        try:
+            with legacy_engine.begin() as conn:
+                conn.execute(text("""
+                    CREATE TABLE model_runs (
+                        id INTEGER PRIMARY KEY,
+                        model_version VARCHAR(40) NOT NULL UNIQUE,
+                        model_name VARCHAR(100) NOT NULL,
+                        trained_at DATETIME NOT NULL,
+                        threshold FLOAT NOT NULL,
+                        metrics JSON NOT NULL,
+                        parameters JSON NOT NULL,
+                        is_active BOOLEAN NOT NULL DEFAULT 0,
+                        created_at DATETIME NOT NULL
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE predictions (
+                        id INTEGER PRIMARY KEY,
+                        created_at DATETIME NOT NULL,
+                        model_version VARCHAR(40) NOT NULL,
+                        input_data JSON NOT NULL,
+                        predicted_class VARCHAR(10) NOT NULL,
+                        probability FLOAT NOT NULL,
+                        latency_ms FLOAT NOT NULL
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE training_datasets (
+                        id INTEGER PRIMARY KEY,
+                        filename VARCHAR(255) NOT NULL,
+                        uploaded_at DATETIME NOT NULL,
+                        row_count INTEGER NOT NULL CHECK (row_count > 0),
+                        file_size_bytes BIGINT,
+                        status VARCHAR(50) NOT NULL,
+                        notes TEXT
+                    )
+                """))
+                conn.execute(text("""
+                    INSERT INTO predictions (id, created_at, model_version, input_data, predicted_class, probability, latency_ms)
+                    VALUES (1, '2026-11-17 00:00:00', 'v20261117002816', '{"age": 40}', '>50K', 0.91, 10.5)
+                """))
+                conn.execute(text("""
+                    INSERT INTO training_datasets (id, filename, uploaded_at, row_count, file_size_bytes, status, notes)
+                    VALUES (1, 'old.csv', '2026-11-17 00:00:00', 50, 2048, 'processed', 'legacy')
+                """))
+
+            # Ejecutar migración dos veces para probar idempotencia
+            upgrade_sqlite_schema(legacy_engine)
+            upgrade_sqlite_schema(legacy_engine)
+
+            with legacy_engine.begin() as conn:
+                # 1. Datos heredados preservados con source='prediction' y actual_class=NULL
+                row = conn.execute(
+                    text("SELECT id, predicted_class, actual_class, actual_income_usd, source FROM predictions WHERE id = 1")
+                ).fetchone()
+                self.assertEqual(tuple(row), (1, ">50K", None, None, "prediction"))
+
+                # 2. Ahora permite insertar filas CSV con predicted_class=NULL y model_version=NULL
+                conn.execute(text("""
+                    INSERT INTO predictions (created_at, model_version, input_data, predicted_class, actual_class, actual_income_usd, probability, latency_ms, source, row_hash)
+                    VALUES ('2026-12-04 00:00:00', NULL, '{"age": 30}', NULL, '<=50K', 32000.0, NULL, NULL, 'csv_upload', 'hash_csv_legacy_1')
+                """))
+
+                # 3. training_datasets ahora permite row_count = 0 y tiene columnas nuevas
+                conn.execute(text("""
+                    INSERT INTO training_datasets (filename, uploaded_at, row_count, total_rows, inserted_rows, duplicate_rows, invalid_rows, status)
+                    VALUES ('all_bad.csv', '2026-12-04 00:00:00', 0, 5, 0, 0, 5, 'processed')
+                """))
+                td_cnt = conn.execute(text("SELECT count(*) FROM training_datasets")).scalar()
+                self.assertEqual(td_cnt, 2)
+        finally:
+            legacy_engine.dispose()
+            if legacy_db_path.exists():
+                legacy_db_path.unlink()
+
+    def test_29_startup_preserves_explicit_older_model_over_newer_manifest(self):
+        """Qodo Finding #3: Verifica que un redeploy con manifiesto empaquetado más nuevo no sobreescriba una versión anterior elegida en BD."""
+        import asyncio
+        models = [m for m in self.client.get("/api/v1/models").json() if m["can_activate"]]
+        self.assertGreaterEqual(len(models), 2)
+        older = min(models, key=lambda m: m["model_version"])
+        newer = max(models, key=lambda m: m["model_version"])
+
+        # Activar deliberadamente el modelo más antiguo en BD
+        r_act = self.client.post(f"/api/v1/models/{older['model_version']}/activate", headers=self.auth_headers)
+        self.assertEqual(r_act.status_code, 200)
+
+        # Simular redeploy que restaura active_version.json apuntando al modelo empaquetado más nuevo
+        manifest_path = settings.ARTIFACTS_DIR / "active_version.json"
+        manifest_path.write_text(
+            json.dumps({
+                "model_version": newer["model_version"],
+                "model_file": f"model_{newer['model_version']}.joblib",
+                "metadata_file": f"metadata_{newer['model_version']}.json",
+                "threshold": newer["threshold"],
+                "published_at": "2026-12-04T23:59:59+00:00",
+            }),
+            encoding="utf-8",
+        )
+
+        async def _run_startup():
+            async with lifespan(app):
+                pass
+
+        asyncio.run(_run_startup())
+
+        # Debe haberse preservado la elección explícita `older` tanto en memoria, BD y manifiesto reconciliado
+        self.assertEqual(ml_service.model_version, older["model_version"])
+        reconciled = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(reconciled["model_version"], older["model_version"])
+        with SessionLocal() as db:
+            active_run = db.query(ModelRun).filter(ModelRun.is_active == True).first()
+            self.assertEqual(active_run.model_version, older["model_version"])
+
+    def test_30_upload_rejects_duplicate_headers_overlong_filename_and_hides_db_errors(self):
+        """Qodo Findings #4 y #6: Rechaza cabeceras duplicadas/equivalentes, nombres >255 chars y oculta detalles SQL en 500."""
+        from unittest.mock import patch
+
+        # A. Cabeceras equivalentes tras normalización ('age' y 'Age', 'education-num' y 'education_num')
+        dup_hdr_csv = (
+            "age,Age,workclass,education_num,marital_status,occupation,relationship,race,sex,hours_per_week,income\n"
+            "35,90,Private,13,Married-civ-spouse,Exec-managerial,Husband,White,Male,40,>50K\n"
+        ).encode("utf-8")
+        r_dup = self.client.post(
+            "/api/v1/train/upload",
+            files={"file": ("dup_headers.csv", dup_hdr_csv, "text/csv")},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(r_dup.status_code, 400)
+        self.assertIn("duplicadas", r_dup.json()["detail"].lower())
+
+        # B. Nombre de archivo superior a 255 caracteres -> 400 Bad Request
+        long_name = ("a" * 252) + ".csv"  # 256 chars
+        valid_csv = (
+            "age,workclass,education_num,marital_status,occupation,relationship,race,sex,hours_per_week,income\n"
+            "37,Private,13,Married-civ-spouse,Exec-managerial,Husband,White,Male,40,>50K\n"
+        ).encode("utf-8")
+        r_long = self.client.post(
+            "/api/v1/train/upload",
+            files={"file": (long_name, valid_csv, "text/csv")},
+            headers=self.auth_headers,
+        )
+        self.assertEqual(r_long.status_code, 400)
+        self.assertIn("255", r_long.json()["detail"])
+
+        # C. Error inesperado en persistencia -> 500 genérico SIN exponer texto interno SQL
+        with patch(
+            "app.services.dataset_ingestion_service._bulk_insert_predictions",
+            side_effect=RuntimeError("FATAL_INTERNAL_SQL_SECRET_STRING_12345"),
+        ):
+            r_err = self.client.post(
+                "/api/v1/train/upload",
+                files={"file": ("db_boom.csv", valid_csv, "text/csv")},
+                headers=self.auth_headers,
+            )
+        self.assertEqual(r_err.status_code, 500)
+        self.assertNotIn("FATAL_INTERNAL_SQL_SECRET_STRING_12345", r_err.json()["detail"])
+
+    def test_31_failed_model_switch_compensates_db_active_flag(self):
+        """Qodo Findings #8 y #9: Si falla la carga tras commit en activate_model_version, la BD compensa is_active."""
+        from unittest.mock import patch
+
+        models = [m for m in self.client.get("/api/v1/models").json() if m["can_activate"]]
+        self.assertGreaterEqual(len(models), 2)
+        current = next(m for m in models if m["is_serving"])
+        other = next(m for m in models if not m["is_serving"])
+
+        orig_load = ml_service.load_active_model
+
+        def fail_on_target(target_version=None, raise_on_missing=False):
+            if target_version == other["model_version"] and raise_on_missing:
+                raise RuntimeError("Fallo simulado al cargar modelo en memoria durante Hot-Swap")
+            return orig_load(target_version=target_version, raise_on_missing=raise_on_missing)
+
+        with patch.object(ml_service, "load_active_model", side_effect=fail_on_target):
+            r_fail = self.client.post(
+                f"/api/v1/models/{other['model_version']}/activate",
+                headers=self.auth_headers,
+            )
+        self.assertEqual(r_fail.status_code, 500)
+
+        # Verificar que la transacción compensatoria restauró `current` como activo en BD y memoria
+        with SessionLocal() as db:
+            active_runs = db.query(ModelRun).filter(ModelRun.is_active == True).all()
+            self.assertEqual(len(active_runs), 1)
+            self.assertEqual(active_runs[0].model_version, current["model_version"])
+        self.assertEqual(ml_service.model_version, current["model_version"])
+
+    def test_32_upload_and_retrain_locks_reject_overlapping_operations(self):
+        """Qodo Finding #7: Rechaza con 409 Conflict si se solicita reentrenamiento durante una carga CSV o viceversa."""
+        from unittest.mock import patch
+        from app.routes import train as train_routes
+
+        # A. Upload en progreso -> /retrain responde 409 Conflict
+        with patch.object(train_routes._is_uploading_lock, "locked", return_value=True):
+            r_ret = self.client.post("/api/v1/retrain", json={}, headers=self.auth_headers)
+        self.assertEqual(r_ret.status_code, 409)
+
+        # B. Retrain en progreso -> /train/upload responde 409 Conflict
+        valid_csv = (
+            "age,workclass,education_num,marital_status,occupation,relationship,race,sex,hours_per_week,income\n"
+            "37,Private,13,Married-civ-spouse,Exec-managerial,Husband,White,Male,40,>50K\n"
+        ).encode("utf-8")
+        with patch.object(train_routes._is_retraining_lock, "locked", return_value=True):
+            r_up = self.client.post(
+                "/api/v1/train/upload",
+                files={"file": ("blocked.csv", valid_csv, "text/csv")},
+                headers=self.auth_headers,
+            )
+        self.assertEqual(r_up.status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

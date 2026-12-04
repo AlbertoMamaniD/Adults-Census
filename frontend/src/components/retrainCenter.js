@@ -216,6 +216,35 @@ function setupRetrainEvents(container) {
   }
 
   let currentUploadedDatasetId = null;
+  let pendingUploads = 0;
+  let isRetraining = false;
+  const originalRetrainBtnHtml = btnStartRetrain?.innerHTML || '';
+
+  function syncRetrainControlState() {
+    if (!btnStartRetrain) return;
+    if (pendingUploads > 0) {
+      btnStartRetrain.disabled = true;
+      btnStartRetrain.innerHTML = '<span class="spinner" aria-hidden="true"></span> Esperando fin de carga CSV...';
+    } else if (isRetraining) {
+      btnStartRetrain.disabled = true;
+    } else {
+      btnStartRetrain.disabled = false;
+      btnStartRetrain.innerHTML = originalRetrainBtnHtml;
+    }
+  }
+
+  async function runManagedUpload(file) {
+    pendingUploads += 1;
+    syncRetrainControlState();
+    try {
+      await handleFileUpload(file, uploadStatus, container, (id) => {
+        currentUploadedDatasetId = id;
+      });
+    } finally {
+      pendingUploads = Math.max(0, pendingUploads - 1);
+      syncRetrainControlState();
+    }
+  }
 
   // Eventos de Dropzone
   dropzone.addEventListener('click', () => fileInput.click());
@@ -231,30 +260,31 @@ function setupRetrainEvents(container) {
     e.preventDefault();
     dropzone.classList.remove('dragover');
     if (e.dataTransfer.files.length > 0) {
-      handleFileUpload(e.dataTransfer.files[0], uploadStatus, container, (id) => {
-        currentUploadedDatasetId = id;
-      });
+      runManagedUpload(e.dataTransfer.files[0]);
     }
   });
 
   fileInput.addEventListener('change', (e) => {
     if (e.target.files.length > 0) {
-      handleFileUpload(e.target.files[0], uploadStatus, container, (id) => {
-        currentUploadedDatasetId = id;
-      });
+      runManagedUpload(e.target.files[0]);
       fileInput.value = '';
     }
   });
 
   // Botón Reentrenar desde BD
   btnStartRetrain.addEventListener('click', async () => {
+    if (pendingUploads > 0) {
+      window.showToast?.('Espere a que termine la carga del CSV en curso antes de entrenar.', 'warning');
+      return;
+    }
     if (!apiService.isAuthenticated()) {
       window.showToast?.('Se requiere autenticación para reentrenar el modelo.', 'error');
       window.openLoginModal?.();
       return;
     }
 
-    btnStartRetrain.disabled = true;
+    isRetraining = true;
+    syncRetrainControlState();
     terminal.innerHTML = '';
     const initLine = document.createElement('div');
     initLine.style.color = '#38bdf8';
@@ -379,7 +409,8 @@ function setupRetrainEvents(container) {
       wsBadge.className = 'badge badge-negative';
       window.showToast?.(`Error al entrenar: ${err.message}`, 'error');
     } finally {
-      btnStartRetrain.disabled = false;
+      isRetraining = false;
+      syncRetrainControlState();
     }
   });
 }

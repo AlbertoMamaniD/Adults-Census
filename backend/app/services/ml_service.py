@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import json
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -35,6 +36,8 @@ class MLService:
         self._lock = threading.Lock()
         self._snapshot: Optional[ModelSnapshot] = None
         self.requested_version: Optional[str] = None
+        self._manifest_mtime_ns: Optional[int] = None
+        self._manifest_version: Optional[str] = None
         self.load_active_model(raise_on_missing=False)
 
     @property
@@ -162,14 +165,63 @@ class MLService:
 
         with self._lock:
             self._snapshot = new_snapshot
+            try:
+                if active_version_file.exists():
+                    self._manifest_mtime_ns = os.stat(active_version_file).st_mtime_ns
+                    self._manifest_version = version
+            except OSError:
+                pass
 
         logger.info(
             f"Metadatos y modelo publicados atómicamente. Versión: {version}, Umbral Calibrado: {threshold:.4f} "
             f"(Fallback: {is_fallback})"
         )
 
+    def sync_active_model_if_changed(self) -> bool:
+        """
+        Sincronización multi-worker (Qodo Finding #1):
+        Inspecciona con costo O(1) (stat) el manifiesto compartido `active_version.json`.
+        Si otro worker publicó o alternó el modelo activo, recarga la instantánea atómicamente
+        antes de atender inferencias o consultas de métricas.
+        """
+        active_version_file = settings.ARTIFACTS_DIR / "active_version.json"
+        try:
+            st = os.stat(active_version_file)
+        except OSError:
+            return False
+
+        mtime_ns = st.st_mtime_ns
+        snap = self._snapshot
+        if snap is not None and self._manifest_mtime_ns == mtime_ns:
+            return False
+
+        try:
+            with open(active_version_file, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+            manifest_version = manifest.get("model_version")
+        except Exception as exc:
+            logger.warning(f"No se pudo leer active_version.json durante sincronización multi-worker: {exc}")
+            return False
+
+        if not manifest_version:
+            return False
+
+        if snap is not None and snap.model_version == manifest_version and not snap.is_fallback:
+            with self._lock:
+                self._manifest_mtime_ns = mtime_ns
+                self._manifest_version = manifest_version
+            return False
+
+        logger.info(
+            f"Detectado cambio de versión activa publicado por otro worker "
+            f"('{snap.model_version if snap else None}' → '{manifest_version}'). Recargando instantánea..."
+        )
+        self.load_active_model(target_version=manifest_version, raise_on_missing=False)
+        return True
+
     def predict(self, input_data: PredictionInput, db: Optional[Session] = None) -> PredictionResponse:
         """Ejecuta inferencia en tiempo real leyendo una instantánea inmutable consistente (Qodo Finding 13)."""
+        self.sync_active_model_if_changed()
         snapshot = self._snapshot
         if snapshot is None or snapshot.model is None:
             self.load_active_model(raise_on_missing=False)
@@ -300,6 +352,7 @@ class MLService:
 
     def get_metrics(self) -> Dict[str, Any]:
         """Retorna las métricas y configuración del modelo activo."""
+        self.sync_active_model_if_changed()
         if not self.metadata:
             self.load_active_model(raise_on_missing=False)
         if not self.metadata:

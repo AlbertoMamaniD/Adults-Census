@@ -28,7 +28,10 @@ from sqlalchemy import text
 from app.config import settings
 from app.database.connection import SessionLocal
 from app.database.models import ModelRun, Prediction, TrainingDataset
-from app.services.dataset_ingestion_service import normalize_column_name
+from app.services.dataset_ingestion_service import (
+    MAX_TOTAL_VALIDATED_ROWS,
+    normalize_column_name,
+)
 from app.services.ml_service import ml_service
 from app.services.websocket_manager import ws_manager
 
@@ -97,10 +100,19 @@ def _load_validated_training_dataframe_from_db():
       - Predicciones generadas por la IA sin validación humana (actual_class IS NULL).
     """
     with SessionLocal() as db_session:
+        # Qodo Finding #5: Acotar explícitamente el presupuesto de memoria al consultar registros validados
         rows = (
             db_session.query(Prediction.input_data, Prediction.actual_class, Prediction.source)
             .filter(Prediction.actual_class.isnot(None))
+            .order_by(Prediction.id.desc())
+            .limit(MAX_TOTAL_VALIDATED_ROWS + 1)
             .all()
+        )
+
+    if len(rows) > MAX_TOTAL_VALIDATED_ROWS:
+        raise ValueError(
+            f"La base de datos supera el presupuesto máximo de entrenamiento en memoria "
+            f"({MAX_TOTAL_VALIDATED_ROWS:,} registros validados). Archive lotes antiguos antes de reentrenar."
         )
 
     if not rows:
@@ -262,11 +274,13 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
                     elif cost == fallback_min_cost:
                         fallback_cost_thresholds.append(t_rounded)
 
+        used_fallback_threshold = False
         if min_cost_thresholds:
             # Ante empate en costo mínimo, seleccionar la mediana para máxima estabilidad
             best_threshold = round(float(np.median(min_cost_thresholds)), 4)
         elif fallback_cost_thresholds:
             best_threshold = round(float(np.median(fallback_cost_thresholds)), 4)
+            used_fallback_threshold = True
 
         robust_threshold = float(best_threshold)
 
@@ -278,6 +292,7 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
         rec_val = float(recall_score(y_test, y_final, zero_division=0))
         acc_val = float(accuracy_score(y_test, y_final))
         roc_val = float(roc_auc_score(y_test, y_proba))
+        meets_pr_targets = bool(prec_val >= 0.75 and rec_val >= 0.60)
 
         # ID de versión único resistente a colisiones concurrentes (Qodo Finding 6)
         new_version = f"v{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -306,11 +321,25 @@ def run_retrain_pipeline(csv_path: Optional[Path] = None, dataset_id: Optional[i
             "training_rows_used": training_rows_used,
             "csv_rows_used": csv_rows_used,
             "human_validated_rows_used": human_validated_rows_used,
+            "used_fallback_threshold": used_fallback_threshold,
+            "meets_pr_targets": meets_pr_targets,
         }
 
-        # Control de calidad CRISP-ML(Q) obligatorio (Qodo Finding 3):
-        # Exigir MCC >= 0.50 y ROC-AUC >= 0.85 sobre el umbral óptimo de costo asimétrico 3:1
-        quality_passed = bool(mcc_val >= 0.50 and roc_val >= 0.85)
+        # Control de calidad CRISP-ML(Q) (Qodo Finding #10):
+        # Exigir umbral calibrado válido (factible o respaldo explícito con MCC >= 0.50) y ROC-AUC >= 0.85.
+        # Si se empleó umbral de respaldo (lote reducido sin punto simultáneo P>=75% & R>=60%), emitir aviso explícito.
+        quality_passed = bool(
+            (min_cost_thresholds or fallback_cost_thresholds)
+            and mcc_val >= 0.50
+            and roc_val >= 0.85
+        )
+        if quality_passed and used_fallback_threshold:
+            logger.warning(
+                f"AVISO CRISP-ML(Q) en candidato '{new_version}': se promovió con umbral de respaldo "
+                f"(θ={robust_threshold:.4f}) porque el lote ({training_rows_used} filas) no alcanzó "
+                f"simultáneamente Precisión>=75% y Recall>=60% (obtenido: Prec={prec_val:.4f}, Rec={rec_val:.4f}, "
+                f"MCC={mcc_val:.4f}, ROC-AUC={roc_val:.4f})."
+            )
 
         if not quality_passed:
             logger.warning(

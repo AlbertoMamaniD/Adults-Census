@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Union
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import case, func
@@ -15,14 +16,17 @@ from app.schemas.training import (
     UploadDatasetResponse,
 )
 from app.services.auth_service import get_current_user
-from app.services.dataset_ingestion_service import ingest_csv_bytes_to_db
+from app.services.dataset_ingestion_service import (
+    MAX_FILENAME_LENGTH,
+    ingest_csv_bytes_to_db,
+)
 from app.services.ml_service import ml_service
 from app.services.retrain_service import emit_progress, run_retrain_pipeline
 
 router = APIRouter(prefix="", tags=["Entrenamiento y MLOps"])
 logger = logging.getLogger("train_routes")
 
-# Bloqueos concurrentes para ingesta a BD y reentrenamiento
+# Bloqueos concurrentes para coordinar ingesta a BD y reentrenamiento (Qodo Findings #5 y #7)
 _is_retraining_lock = asyncio.Lock()
 _is_uploading_lock = asyncio.Lock()
 
@@ -30,10 +34,10 @@ MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB límite
 CHUNK_SIZE_BYTES = 1024 * 1024          # 1 MB por chunk de lectura
 
 
-def _ingest_in_isolated_session(csv_bytes: bytes, filename: str) -> dict:
-    """Ejecuta la ingesta fila por fila en una sesión DB propia dentro del hilo trabajador."""
+def _ingest_in_isolated_session(csv_buffer: Union[bytes, bytearray], filename: str) -> dict:
+    """Ejecuta la ingesta fila por fila en una sesión DB propia dentro del hilo trabajador sin duplicar el buffer."""
     with SessionLocal() as thread_db:
-        return ingest_csv_bytes_to_db(csv_bytes=csv_bytes, filename=filename, db=thread_db)
+        return ingest_csv_bytes_to_db(csv_bytes=csv_buffer, filename=filename, db=thread_db)
 
 
 @router.get(
@@ -112,34 +116,55 @@ async def upload_training_dataset(
     file: UploadFile = File(..., description="Archivo CSV con registros históricos para cargar a la base de datos"),
     user: dict = Depends(get_current_user),
 ):
-    if not file.filename or not file.filename.lower().endswith(".csv"):
+    clean_filename = Path(file.filename or "").name.strip()
+    if not clean_filename or not clean_filename.lower().endswith(".csv"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Formato inválido. Solo se admiten archivos con extensión .csv.",
         )
 
-    # Lectura en streaming en memoria con control estricto de tamaño (NO guarda archivos en disco)
-    buffer = bytearray()
-    while True:
-        chunk = await file.read(CHUNK_SIZE_BYTES)
-        if not chunk:
-            break
-        buffer.extend(chunk)
-        if len(buffer) > MAX_FILE_SIZE_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="El archivo excede el tamaño máximo permitido de 50 MB.",
-            )
-
-    if len(buffer) == 0:
+    if len(clean_filename) > MAX_FILENAME_LENGTH:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="El archivo proporcionado está vacío (0 bytes).",
+            detail=f"El nombre del archivo supera el máximo permitido de {MAX_FILENAME_LENGTH} caracteres.",
         )
 
-    # Serializar la ingesta para evitar condiciones de carrera de duplicados entre dos cargas simultáneas
+    # Qodo Finding #7: Rechazar carga si hay un reentrenamiento activo para evitar solapamiento
+    if _is_retraining_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Hay un proceso de reentrenamiento en ejecución. Espere a que finalice antes de cargar nuevos datos.",
+        )
+
+    # Qodo Finding #5: Adquirir el lock ANTES de leer el archivo completo en memoria
+    # para que peticiones concurrentes no retengan múltiples buffers de 50 MB simultáneamente
+    # y evitar copias duplicadas pasando el bytearray directamente.
     async with _is_uploading_lock:
-        result = await asyncio.to_thread(_ingest_in_isolated_session, bytes(buffer), file.filename)
+        if _is_retraining_lock.locked():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Hay un proceso de reentrenamiento en ejecución. Espere a que finalice antes de cargar nuevos datos.",
+            )
+
+        buffer = bytearray()
+        while True:
+            chunk = await file.read(CHUNK_SIZE_BYTES)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if len(buffer) > MAX_FILE_SIZE_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="El archivo excede el tamaño máximo permitido de 50 MB.",
+                )
+
+        if len(buffer) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El archivo proporcionado está vacío (0 bytes).",
+            )
+
+        result = await asyncio.to_thread(_ingest_in_isolated_session, buffer, clean_filename)
 
     return UploadDatasetResponse(**result)
 
@@ -172,9 +197,21 @@ async def trigger_retrain(
             detail="Ya existe un proceso de reentrenamiento en ejecución. Espere a que finalice.",
         )
 
+    # Qodo Finding #7: Impedir que el reentrenamiento comience mientras una ingesta CSV aún no ha hecho commit
+    if _is_uploading_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Hay una carga de dataset CSV en progreso. Espere a que termine antes de iniciar el reentrenamiento.",
+        )
+
     selected_dataset_id = payload.dataset_id if payload else None
 
     async with _is_retraining_lock:
+        if _is_uploading_lock.locked():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Hay una carga de dataset CSV en progreso. Espere a que termine antes de iniciar el reentrenamiento.",
+            )
         try:
             # 1. Notificar inicio vía WebSocket
             await emit_progress(
@@ -225,10 +262,18 @@ async def trigger_retrain(
                     human_validated_rows_used=result.get("human_validated_rows_used"),
                 )
 
+            fallback_notice = ""
+            if result.get("metrics", {}).get("used_fallback_threshold"):
+                fallback_notice = (
+                    " [AVISO: lote reducido — se aplicó umbral de respaldo de costo mínimo; "
+                    "Precisión/Recall fuera de meta simultánea 75%/60%]."
+                )
+
             success_msg = (
                 f"Nuevo modelo {result['new_model_version']} desplegado con éxito "
                 f"({result.get('training_rows_used', 0)} filas reales: "
                 f"{result.get('csv_rows_used', 0)} de CSV + {result.get('human_validated_rows_used', 0)} validadas a mano)."
+                f"{fallback_notice}"
             )
             await emit_progress("completed", 100, success_msg, payload=result)
 

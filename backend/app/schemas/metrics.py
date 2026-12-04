@@ -21,6 +21,8 @@ class MetricsDetails(BaseModel):
     training_rows_used: Optional[int] = Field(default=None, description="Total de registros con resultado REAL usados en el entrenamiento")
     csv_rows_used: Optional[int] = Field(default=None, description="Filas provenientes de carga CSV usadas en entrenamiento")
     human_validated_rows_used: Optional[int] = Field(default=None, description="Predicciones validadas a mano usadas en entrenamiento")
+    used_fallback_threshold: Optional[bool] = Field(default=None, description="Indica si se aplicó umbral de respaldo de costo mínimo por lote pequeño")
+    meets_pr_targets: Optional[bool] = Field(default=None, description="Indica si el modelo cumple simultáneamente Precisión >= 75% y Recall >= 60%")
 
 
 class ModelMetricsResponse(BaseModel):
