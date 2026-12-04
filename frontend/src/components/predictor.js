@@ -6,6 +6,7 @@
 import { apiService } from '../services/apiService.js';
 import { stateService } from '../services/stateService.js';
 import { loadHistory } from './historyTable.js';
+import { loadTrainingStats } from './retrainCenter.js';
 
 export function renderPredictor(containerId) {
   const container = document.getElementById(containerId);
@@ -22,7 +23,7 @@ export function renderPredictor(containerId) {
       <div class="bank-callout-text">
         <h4>Sistema Inteligente de Evaluación y Precalificación de Crédito</h4>
         <p>
-          Esta herramienta analiza la información sociodemográfica y patrimonial del solicitante para determinar si tiene una capacidad económica anual superior a <strong>$50.000 USD</strong>. Permite precalificar productos de alto monto de forma ágil, aplicando un umbral conservador de seguridad (θ = 0.77) para prevenir la mora y resguardar el capital del banco.
+          Esta herramienta analiza la información sociodemográfica y patrimonial del solicitante para determinar si tiene una capacidad económica anual superior a <strong>$50.000 USD</strong>. Permite precalificar productos de alto monto de forma ágil, aplicando el umbral calibrado activo (<strong id="predictor-banner-threshold">θ = 0.77</strong>) para prevenir la mora y resguardar el capital del banco.
         </p>
       </div>
     </div>
@@ -188,13 +189,13 @@ export function renderPredictor(containerId) {
 
             <div class="form-group">
               <label for="capital_gain" class="form-label">Ganancias de Capital / Dividendos <span>(USD)</span></label>
-              <input type="number" id="capital_gain" name="capital_gain" class="form-control" min="0" value="2174" step="100" required />
+              <input type="number" id="capital_gain" name="capital_gain" class="form-control" min="0" value="2174" step="any" required />
               <span class="form-hint">Rendimientos anuales por acciones, inmuebles o inversiones.</span>
             </div>
 
             <div class="form-group">
               <label for="capital_loss" class="form-label">Obligaciones o Pérdidas Financieras <span>(USD)</span></label>
-              <input type="number" id="capital_loss" name="capital_loss" class="form-control" min="0" value="0" step="100" required />
+              <input type="number" id="capital_loss" name="capital_loss" class="form-control" min="0" value="0" step="any" required />
               <span class="form-hint">Pérdidas de capital o pasivos anuales declarados.</span>
             </div>
           </div>
@@ -266,6 +267,25 @@ export function renderPredictor(containerId) {
               <span id="recommendation-text" style="line-height: 1.5; color: var(--color-primary-800);">--</span>
             </div>
 
+            <!-- Validación Humana del Resultado REAL -->
+            <div id="predict-validation-box" class="predict-validation-box hidden">
+              <div class="predict-validation-header">
+                <span>Validación Humana (Resultado REAL)</span>
+                <span class="badge badge-warning" id="predict-actual-badge">Pendiente</span>
+              </div>
+              <p class="predict-validation-hint">
+                Ingrese el ingreso real anual en dólares ($ USD) o elija la clase real directamente (si supera $50.000 USD se clasifica automáticamente como <strong>&gt;50K</strong>).
+              </p>
+              <div class="actual-usd-row" style="margin-bottom: 0.5rem;">
+                <input type="number" id="predict-actual-usd-input" class="actual-usd-input" min="0" step="any" placeholder="Ej. 65000 o 32000 ($ USD)" aria-label="Ingreso anual real en dólares" />
+                <button type="button" id="btn-confirm-real-usd" class="btn-validate save-usd">Guardar Monto $</button>
+              </div>
+              <div class="actual-class-actions">
+                <button type="button" id="btn-confirm-real-pos" class="btn-validate pos">Marcar REAL: &gt;50K</button>
+                <button type="button" id="btn-confirm-real-neg" class="btn-validate neg">Marcar REAL: &lt;=50K</button>
+              </div>
+            </div>
+
             <!-- Trazabilidad Bancaria -->
             <div style="margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--color-primary-200); display: flex; justify-content: space-between; align-items: center; font-size: var(--font-size-micro); color: var(--color-primary-500);">
               <span>Latencia de cálculo: <strong id="latency-text" style="color: var(--color-primary-800);">-- ms</strong></span>
@@ -288,22 +308,34 @@ function setupPredictorEvents(container) {
   stateService.subscribe((state) => {
     const versionEl = container.querySelector('#result-model-version');
     const threshLabel = container.querySelector('#prob-threshold-label');
+    const bannerThresh = container.querySelector('#predictor-banner-threshold');
     if (versionEl && state.activeModel) {
       versionEl.textContent = state.activeModel;
     }
-    if (threshLabel && state.threshold) {
-      threshLabel.textContent = `Filtro Bancario: ${(state.threshold * 100).toFixed(1)}%`;
+    if (state.threshold !== null && state.threshold !== undefined) {
+      if (threshLabel) {
+        threshLabel.textContent = `Filtro Bancario: ${(Number(state.threshold) * 100).toFixed(1)}%`;
+      }
+      if (bannerThresh) {
+        bannerThresh.textContent = `θ = ${Number(state.threshold).toFixed(2)}`;
+      }
     }
   });
 
   // Inicialización de badge y umbral con el estado actual
   const initVersion = container.querySelector('#result-model-version');
   const initThresh = container.querySelector('#prob-threshold-label');
+  const initBannerThresh = container.querySelector('#predictor-banner-threshold');
   if (initVersion && stateService.activeModel) {
     initVersion.textContent = stateService.activeModel;
   }
-  if (initThresh && stateService.threshold) {
-    initThresh.textContent = `Filtro Bancario: ${(stateService.threshold * 100).toFixed(1)}%`;
+  if (stateService.threshold !== null && stateService.threshold !== undefined) {
+    if (initThresh) {
+      initThresh.textContent = `Filtro Bancario: ${(Number(stateService.threshold) * 100).toFixed(1)}%`;
+    }
+    if (initBannerThresh) {
+      initBannerThresh.textContent = `θ = ${Number(stateService.threshold).toFixed(2)}`;
+    }
   }
 
   // Botón Ejemplo Solvente
@@ -320,10 +352,7 @@ function setupPredictorEvents(container) {
     form.capital_loss.value = 0;
     form.hours_per_week.value = 50;
     form.native_country.value = 'United-States';
-    window.showToast?.('Cargado perfil de prueba: Solicitante de Alta Solvencia', 'success');
-    if (typeof form.requestSubmit === 'function') {
-      form.requestSubmit();
-    }
+    window.showToast?.('Perfil Solvente cargado en el formulario. Presione "Emitir Dictamen Crediticio" para evaluar.', 'info');
   });
 
   // Botón Ejemplo Riesgo
@@ -340,9 +369,70 @@ function setupPredictorEvents(container) {
     form.capital_loss.value = 0;
     form.hours_per_week.value = 25;
     form.native_country.value = 'United-States';
-    window.showToast?.('Cargado perfil de prueba: Riesgo de Insolvencia', 'warning');
-    if (typeof form.requestSubmit === 'function') {
-      form.requestSubmit();
+    window.showToast?.('Perfil de Riesgo cargado en el formulario. Presione "Emitir Dictamen Crediticio" para evaluar.', 'info');
+  });
+
+  // Botones de validación humana directa en el dictamen (por monto real $ USD o por categoría)
+  let lastPredictionId = null;
+  const btnConfirmPos = container.querySelector('#btn-confirm-real-pos');
+  const btnConfirmNeg = container.querySelector('#btn-confirm-real-neg');
+  const btnConfirmUsd = container.querySelector('#btn-confirm-real-usd');
+  const inputActualUsd = container.querySelector('#predict-actual-usd-input');
+  const actualBadge = container.querySelector('#predict-actual-badge');
+
+  async function handleConfirmReal(actualVal = null, actualUsd = null) {
+    if (!lastPredictionId) return;
+    if (!apiService.isAuthenticated()) {
+      window.showToast?.('Inicie sesión como analista para registrar el resultado REAL.', 'error');
+      window.openLoginModal?.();
+      return;
+    }
+    if (btnConfirmPos) btnConfirmPos.disabled = true;
+    if (btnConfirmNeg) btnConfirmNeg.disabled = true;
+    if (btnConfirmUsd) btnConfirmUsd.disabled = true;
+    try {
+      const updated = await apiService.updateActualClass(lastPredictionId, actualVal, actualUsd);
+      const resolvedClass = updated.actual_class || actualVal;
+      const usdSuffix = (updated.actual_income_usd !== null && updated.actual_income_usd !== undefined)
+        ? ` ($${Number(updated.actual_income_usd).toLocaleString()} USD)`
+        : '';
+      if (actualBadge) {
+        actualBadge.textContent = `REAL: ${resolvedClass}${usdSuffix}`;
+        actualBadge.className = `badge ${resolvedClass === '>50K' ? 'badge-positive' : 'badge-negative'}`;
+      }
+      btnConfirmPos?.classList.toggle('selected', resolvedClass === '>50K');
+      btnConfirmNeg?.classList.toggle('selected', resolvedClass === '<=50K');
+      window.showToast?.(`Resultado REAL "${resolvedClass}${usdSuffix}" guardado en registro #${lastPredictionId}.`, 'success');
+      const histContainer = document.getElementById('tab-history');
+      if (histContainer) loadHistory(histContainer, 15, 0, true, true);
+      const retrainContainer = document.getElementById('tab-retrain');
+      if (retrainContainer) loadTrainingStats(retrainContainer);
+    } catch (err) {
+      window.showToast?.(`Error al guardar resultado real: ${err.message}`, 'error');
+    } finally {
+      if (btnConfirmPos) btnConfirmPos.disabled = false;
+      if (btnConfirmNeg) btnConfirmNeg.disabled = false;
+      if (btnConfirmUsd) btnConfirmUsd.disabled = false;
+    }
+  }
+
+  btnConfirmPos?.addEventListener('click', () => handleConfirmReal('>50K', null));
+  btnConfirmNeg?.addEventListener('click', () => handleConfirmReal('<=50K', null));
+  const submitPredictUsd = () => {
+    const raw = inputActualUsd?.value?.trim();
+    const num = Number(raw);
+    if (!raw || !Number.isFinite(num) || num < 0 || num > 100000000) {
+      window.showToast?.('Ingrese un monto anual válido en USD entre 0 y 100,000,000 (ej. 65000 o 32000).', 'error');
+      inputActualUsd?.focus();
+      return;
+    }
+    handleConfirmReal(null, num);
+  };
+  btnConfirmUsd?.addEventListener('click', submitPredictUsd);
+  inputActualUsd?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitPredictUsd();
     }
   });
 
@@ -376,15 +466,20 @@ function setupPredictorEvents(container) {
 
     try {
       const resp = await apiService.predict(payload);
+      lastPredictionId = resp.prediction_id || null;
       displayPredictionResult(resp, container);
       
       // Actualizar estado reactivo del sistema en vivo
       stateService.setSystemStatus(true, resp.model_version, resp.threshold_applied);
       
-      // Actualizar silenciosamente el historial en segundo plano para que al cambiar de pestaña ya esté disponible
+      // Actualizar silenciosamente el historial y estadísticas BD
       const histContainer = document.getElementById('tab-history');
       if (histContainer) {
-        loadHistory(histContainer, 15, 0, true);
+        loadHistory(histContainer, 15, 0, true, true);
+      }
+      const retrainContainer = document.getElementById('tab-retrain');
+      if (retrainContainer) {
+        loadTrainingStats(retrainContainer);
       }
       
       window.showToast?.(`Dictamen emitido: ${resp.predicted_class}`, 'success');
@@ -410,9 +505,29 @@ function displayPredictionResult(res, container) {
   const recommendation = container.querySelector('#recommendation-text');
   const latency = container.querySelector('#latency-text');
   const version = container.querySelector('#result-model-version');
+  const validationBox = container.querySelector('#predict-validation-box');
+  const actualBadge = container.querySelector('#predict-actual-badge');
+  const btnConfirmPos = container.querySelector('#btn-confirm-real-pos');
+  const btnConfirmNeg = container.querySelector('#btn-confirm-real-neg');
 
   resultEmpty.classList.add('hidden');
   resultContent.classList.remove('hidden');
+
+  if (validationBox) {
+    if (res.prediction_id) {
+      validationBox.classList.remove('hidden');
+      if (actualBadge) {
+        actualBadge.textContent = `Pendiente (#${res.prediction_id})`;
+        actualBadge.className = 'badge badge-warning';
+      }
+      btnConfirmPos?.classList.remove('selected');
+      btnConfirmNeg?.classList.remove('selected');
+      const usdInp = container.querySelector('#predict-actual-usd-input');
+      if (usdInp) usdInp.value = '';
+    } else {
+      validationBox.classList.add('hidden');
+    }
+  }
 
   const isSolvent = res.predicted_class === '>50K';
   const probPct = (res.probability * 100).toFixed(1);

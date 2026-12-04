@@ -28,7 +28,7 @@ class StateService {
     this.notify();
   }
 
-  setSystemStatus(online, modelVersion = null, threshold = 0.77) {
+  setSystemStatus(online, modelVersion = null, threshold = null) {
     this.systemOnline = online;
     if (modelVersion) this.activeModel = modelVersion;
     if (threshold !== undefined && threshold !== null) this.threshold = threshold;

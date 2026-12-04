@@ -89,7 +89,7 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     assert.ok(globalThis.document.getElementById('btn-next-page') !== null);
   });
 
-  it('5. renderRetrainCenter debe renderizar el uploader drag & drop, consola WS y botón de acción', () => {
+  it('5. renderRetrainCenter debe renderizar el uploader drag & drop, estadísticas BD, consola WS y botón de acción', () => {
     const root = new MockElement('section', 'tab-retrain');
     globalThis.document._registerElement(root);
 
@@ -101,15 +101,18 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     assert.ok(globalThis.document.getElementById('ws-terminal') !== null);
     assert.ok(globalThis.document.getElementById('retrain-progress-bar') !== null);
     assert.ok(globalThis.document.getElementById('ws-status-badge') !== null);
+    assert.ok(globalThis.document.getElementById('stat-trainable-records') !== null);
+    assert.ok(globalThis.document.getElementById('stat-human-validated') !== null);
   });
 
   it('6. loadMetricsData debe mostrar 0.0% en métricas legítimas de valor cero (Qodo Finding 2)', async () => {
     const root = new MockElement('section', 'tab-metrics');
     globalThis.document._registerElement(root);
-    renderMetricsDashboard('tab-metrics');
 
-    // Simular respuesta del backend con métricas válidas en cero
+    // Simular respuesta del backend antes de renderizar para aislar incluso con servidor local encendido
     const originalGetMetrics = apiService.getMetrics;
+    const originalGetModels = apiService.getModels;
+    apiService.getModels = async () => [];
     apiService.getMetrics = async () => ({
       model_version: 'v_zero_test',
       threshold: 0.50,
@@ -123,6 +126,7 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     });
 
     try {
+      renderMetricsDashboard('tab-metrics');
       await loadMetricsData(root);
 
       const elPrec = root.querySelector('#kpi-precision');
@@ -134,15 +138,17 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
       assert.strictEqual(elRecall.textContent, '0.0%');
     } finally {
       apiService.getMetrics = originalGetMetrics;
+      apiService.getModels = originalGetModels;
     }
   });
 
   it('7. loadMetricsData debe calcular evaluaciones dinámicas en la matriz de confusión (Qodo Finding 9)', async () => {
     const root = new MockElement('section', 'tab-metrics');
     globalThis.document._registerElement(root);
-    renderMetricsDashboard('tab-metrics');
 
     const originalGetMetrics = apiService.getMetrics;
+    const originalGetModels = apiService.getModels;
+    apiService.getModels = async () => [];
     apiService.getMetrics = async () => ({
       model_version: 'v_eval_test',
       threshold: 0.65,
@@ -156,6 +162,7 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
     });
 
     try {
+      renderMetricsDashboard('tab-metrics');
       await loadMetricsData(root);
 
       const elTitle = root.querySelector('#cm-eval-title');
@@ -163,6 +170,7 @@ describe('Componentes del Frontend — Pruebas de Renderizado e Inyección DOM',
       assert.match(elTitle.textContent, /Matriz de Rendimiento Crediticio \(2[.,\s]?500 Clientes Evaluados\)/);
     } finally {
       apiService.getMetrics = originalGetMetrics;
+      apiService.getModels = originalGetModels;
     }
   });
 

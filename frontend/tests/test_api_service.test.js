@@ -156,4 +156,89 @@ describe('ApiService — Cliente HTTP Desacoplado', () => {
       }
     );
   });
+
+  it('6. updateActualClass debe enviar PATCH a /api/v1/history/{id}/actual con actual_class', async () => {
+    apiService.setToken('analista_test_token_123');
+    let capturedUrl = null;
+    let capturedMethod = null;
+    let capturedBody = null;
+
+    globalThis.fetch = async (url, options) => {
+      capturedUrl = url;
+      capturedMethod = options.method;
+      capturedBody = JSON.parse(options.body);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        json: async () => ({ id: 42, predicted_class: '<=50K', actual_class: '>50K', source: 'prediction' }),
+      };
+    };
+
+    const res = await apiService.updateActualClass(42, '>50K');
+    assert.equal(capturedUrl, 'http://127.0.0.1:8000/api/v1/history/42/actual');
+    assert.equal(capturedMethod, 'PATCH');
+    assert.equal(capturedBody.actual_class, '>50K');
+    assert.equal(res.actual_class, '>50K');
+  });
+
+  it('7. getTrainingStats debe consultar GET /api/v1/train/stats con token Bearer', async () => {
+    apiService.setToken('analista_test_token_123');
+    let capturedUrl = null;
+
+    globalThis.fetch = async (url) => {
+      capturedUrl = url;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        json: async () => ({
+          total_records: 5120,
+          csv_records: 5075,
+          ai_predictions: 45,
+          human_validated_predictions: 45,
+          pending_validation_predictions: 0,
+          trainable_records: 5120,
+        }),
+      };
+    };
+
+    const stats = await apiService.getTrainingStats();
+    assert.equal(capturedUrl, 'http://127.0.0.1:8000/api/v1/train/stats');
+    assert.equal(stats.trainable_records, 5120);
+  });
+
+  it('8. getModels y activateModel deben llamar a /api/v1/models y /api/v1/models/{v}/activate', async () => {
+    apiService.setToken('analista_test_token_123');
+    let lastUrl = null;
+    let lastMethod = null;
+
+    globalThis.fetch = async (url, options) => {
+      lastUrl = url;
+      lastMethod = options.method;
+      if (url.endsWith('/models')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          json: async () => [{ model_version: 'v1', is_serving: true, can_activate: true, threshold: 0.77, metrics: { mcc: 0.6192 } }],
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        json: async () => ({ status: 'success', active_model_version: 'v2', threshold: 0.55 }),
+      };
+    };
+
+    const models = await apiService.getModels();
+    assert.equal(lastUrl, 'http://127.0.0.1:8000/api/v1/models');
+    assert.equal(models.length, 1);
+
+    const switched = await apiService.activateModel('v2');
+    assert.equal(lastUrl, 'http://127.0.0.1:8000/api/v1/models/v2/activate');
+    assert.equal(lastMethod, 'POST');
+    assert.equal(switched.active_model_version, 'v2');
+  });
 });
