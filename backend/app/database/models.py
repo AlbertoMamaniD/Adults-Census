@@ -62,6 +62,8 @@ class Prediction(Base):
     actual_class = Column(String(10), nullable=True)
     # Monto real anual en USD ingresado opcionalmente por el encargado (si >50000 => '>50K', sino '<=50K')
     actual_income_usd = Column(Float, nullable=True)
+    # Marca temporal de cuando se confirmó el resultado REAL (validación humana o carga CSV)
+    validated_at = Column(DateTime(timezone=True), nullable=True, index=True)
     probability = Column(Float, nullable=True)
     latency_ms = Column(Float, nullable=True)
     # Origen del registro: 'prediction' (inferencia IA) o 'csv_upload' (carga masiva desde IU)
@@ -79,6 +81,13 @@ class Prediction(Base):
         ),
         Index(
             "idx_predictions_actual_class_not_null",
+            "id",
+            postgresql_where=text("actual_class IS NOT NULL"),
+            sqlite_where=text("actual_class IS NOT NULL"),
+        ),
+        Index(
+            "idx_predictions_validated_at_desc",
+            "validated_at",
             "id",
             postgresql_where=text("actual_class IS NOT NULL"),
             sqlite_where=text("actual_class IS NOT NULL"),

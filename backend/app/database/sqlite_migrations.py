@@ -31,7 +31,7 @@ def upgrade_sqlite_schema(engine: Engine) -> None:
             # (cid, name, type, notnull, dflt_value, pk)
             col_map = {row[1]: {"notnull": row[3]} for row in cols_info}
 
-            required_new_cols = {"actual_class", "actual_income_usd", "source", "row_hash"}
+            required_new_cols = {"actual_class", "actual_income_usd", "validated_at", "source", "row_hash"}
             nullable_ai_cols = {"model_version", "predicted_class", "probability", "latency_ms"}
 
             missing_cols = required_new_cols - set(col_map.keys())
@@ -58,6 +58,7 @@ def upgrade_sqlite_schema(engine: Engine) -> None:
                                 predicted_class VARCHAR(10) NULL,
                                 actual_class VARCHAR(10) NULL,
                                 actual_income_usd FLOAT NULL,
+                                validated_at DATETIME NULL,
                                 probability FLOAT NULL,
                                 latency_ms FLOAT NULL,
                                 source VARCHAR(20) NOT NULL DEFAULT 'prediction',
@@ -69,6 +70,12 @@ def upgrade_sqlite_schema(engine: Engine) -> None:
 
                     actual_class_expr = "actual_class" if "actual_class" in col_map else "NULL"
                     actual_usd_expr = "actual_income_usd" if "actual_income_usd" in col_map else "NULL"
+                    if "validated_at" in col_map:
+                        validated_at_expr = "COALESCE(validated_at, CASE WHEN actual_class IS NOT NULL THEN created_at ELSE NULL END)"
+                    elif "actual_class" in col_map:
+                        validated_at_expr = "CASE WHEN actual_class IS NOT NULL THEN created_at ELSE NULL END"
+                    else:
+                        validated_at_expr = "NULL"
                     source_expr = "COALESCE(source, 'prediction')" if "source" in col_map else "'prediction'"
                     row_hash_expr = "row_hash" if "row_hash" in col_map else "NULL"
 
@@ -77,12 +84,12 @@ def upgrade_sqlite_schema(engine: Engine) -> None:
                             f"""
                             INSERT INTO predictions__migrated (
                                 id, created_at, model_version, input_data,
-                                predicted_class, actual_class, actual_income_usd,
+                                predicted_class, actual_class, actual_income_usd, validated_at,
                                 probability, latency_ms, source, row_hash
                             )
                             SELECT
                                 id, created_at, model_version, input_data,
-                                predicted_class, {actual_class_expr}, {actual_usd_expr},
+                                predicted_class, {actual_class_expr}, {actual_usd_expr}, {validated_at_expr},
                                 probability, latency_ms, {source_expr}, {row_hash_expr}
                             FROM predictions
                             """
@@ -93,15 +100,30 @@ def upgrade_sqlite_schema(engine: Engine) -> None:
                 finally:
                     conn.execute(text("PRAGMA foreign_keys = ON"))
 
+            # Backfill idempotente de validated_at para registros validados existentes
+            conn.execute(
+                text(
+                    "UPDATE predictions SET validated_at = created_at "
+                    "WHERE actual_class IS NOT NULL AND validated_at IS NULL"
+                )
+            )
+
             # Asegurar índices idempotentes en predictions
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_predictions_created_at ON predictions (created_at)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_predictions_model_version ON predictions (model_version)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_predictions_source ON predictions (source)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_predictions_row_hash ON predictions (row_hash)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_predictions_validated_at ON predictions (validated_at)"))
             conn.execute(
                 text(
                     "CREATE INDEX IF NOT EXISTS idx_predictions_actual_class_not_null "
                     "ON predictions (id) WHERE actual_class IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_predictions_validated_at_desc "
+                    "ON predictions (validated_at, id) WHERE actual_class IS NOT NULL"
                 )
             )
             conn.execute(

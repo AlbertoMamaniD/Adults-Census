@@ -24,7 +24,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sqlalchemy import text
+from sqlalchemy import func, text
 from app.config import settings
 from app.database.connection import SessionLocal
 from app.database.models import ModelRun, Prediction, TrainingDataset
@@ -100,11 +100,12 @@ def _load_validated_training_dataframe_from_db():
       - Predicciones generadas por la IA sin validación humana (actual_class IS NULL).
     """
     with SessionLocal() as db_session:
-        # Qodo Finding #5: Acotar explícitamente el presupuesto de memoria al consultar registros validados
+        # Qodo Findings #5 y #4: Acotar memoria seleccionando las validaciones más recientes por validated_at
+        # (con desempate determinístico por id DESC) para no descartar predicciones antiguas validadas hoy.
         rows = (
             db_session.query(Prediction.input_data, Prediction.actual_class, Prediction.source)
             .filter(Prediction.actual_class.isnot(None))
-            .order_by(Prediction.id.desc())
+            .order_by(func.coalesce(Prediction.validated_at, Prediction.created_at).desc(), Prediction.id.desc())
             .limit(MAX_TOTAL_VALIDATED_ROWS + 1)
             .all()
         )

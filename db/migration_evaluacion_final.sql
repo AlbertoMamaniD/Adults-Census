@@ -10,12 +10,18 @@ ALTER TABLE predictions ALTER COLUMN predicted_class DROP NOT NULL;
 ALTER TABLE predictions ALTER COLUMN probability DROP NOT NULL;
 ALTER TABLE predictions ALTER COLUMN latency_ms DROP NOT NULL;
 
--- 2. Agregar columnas de Resultado REAL, Ingreso Real en USD, Origen y Hash de Deduplicación
+-- 2. Agregar columnas de Resultado REAL, Ingreso Real en USD, Fecha de Validación, Origen y Hash de Deduplicación
 ALTER TABLE predictions
     ADD COLUMN IF NOT EXISTS actual_class VARCHAR(10) NULL,
     ADD COLUMN IF NOT EXISTS actual_income_usd DOUBLE PRECISION NULL,
+    ADD COLUMN IF NOT EXISTS validated_at TIMESTAMPTZ NULL,
     ADD COLUMN IF NOT EXISTS source VARCHAR(20) NOT NULL DEFAULT 'prediction',
     ADD COLUMN IF NOT EXISTS row_hash VARCHAR(64) NULL;
+
+-- Backfill de validated_at para registros validados previamente
+UPDATE predictions
+SET validated_at = created_at
+WHERE actual_class IS NOT NULL AND validated_at IS NULL;
 
 -- 3. Constraints de validación en predictions (idempotentes)
 DO $$
@@ -42,6 +48,7 @@ END $$;
 -- 4. Índices de alto rendimiento en predictions
 CREATE INDEX IF NOT EXISTS idx_predictions_source ON predictions (source);
 CREATE INDEX IF NOT EXISTS idx_predictions_actual_class_not_null ON predictions (id) WHERE actual_class IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_predictions_validated_at_desc ON predictions (validated_at DESC, id DESC) WHERE actual_class IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_predictions_row_hash ON predictions (row_hash) WHERE row_hash IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_predictions_csv_row_hash ON predictions (row_hash) WHERE source = 'csv_upload' AND row_hash IS NOT NULL;
 

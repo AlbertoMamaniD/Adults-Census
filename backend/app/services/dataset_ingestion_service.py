@@ -1,4 +1,5 @@
 import csv
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -22,7 +23,7 @@ MAX_DATASET_COLUMNS = 50
 MAX_CATEGORICAL_CARDINALITY = 100
 MAX_FILENAME_LENGTH = 255
 DB_BATCH_SIZE = 1000
-SQLITE_INSERT_BATCH_SIZE = 120  # 120 filas * 8 columnas = 960 parámetros (< límite 999 en SQLite < 3.32)
+SQLITE_INSERT_BATCH_SIZE = 110  # 110 filas * 9 columnas = 990 parámetros (< límite 999 en SQLite < 3.32)
 HASH_LOOKUP_BATCH_SIZE = 5000
 
 REQUIRED_FEATURE_COLS = (
@@ -277,7 +278,7 @@ def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) 
         raw_conn = db.connection().connection
         sql = (
             "INSERT INTO predictions "
-            "(model_version, input_data, predicted_class, actual_class, probability, latency_ms, source, row_hash) "
+            "(model_version, input_data, predicted_class, actual_class, validated_at, probability, latency_ms, source, row_hash) "
             "VALUES %s "
             "ON CONFLICT (row_hash) WHERE source = 'csv_upload' AND row_hash IS NOT NULL DO NOTHING "
             "RETURNING id"
@@ -288,6 +289,7 @@ def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) 
                 json.dumps(r["input_data"], ensure_ascii=False),
                 None,
                 r["actual_class"],
+                r["validated_at"],
                 None,
                 None,
                 "csv_upload",
@@ -303,7 +305,7 @@ def _bulk_insert_predictions(db: Session, rows_to_insert: List[Dict[str, Any]]) 
                     cur,
                     sql,
                     chunk,
-                    template="(%s, %s::jsonb, %s, %s, %s, %s, %s, %s)",
+                    template="(%s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)",
                     page_size=DB_BATCH_SIZE,
                     fetch=True,
                 )
@@ -516,6 +518,7 @@ def ingest_csv_bytes_to_db(csv_bytes: Union[bytes, bytearray], filename: str, db
             if h:
                 existing_hashes.add(h)
 
+    ingested_at = datetime.now(timezone.utc)
     rows_to_insert: List[Dict[str, Any]] = []
     for row_hash, normalized, actual_class in candidates:
         if row_hash in existing_hashes:
@@ -527,6 +530,7 @@ def ingest_csv_bytes_to_db(csv_bytes: Union[bytes, bytearray], filename: str, db
                 "input_data": normalized,
                 "predicted_class": None,
                 "actual_class": actual_class,
+                "validated_at": ingested_at,
                 "probability": None,
                 "latency_ms": None,
                 "source": "csv_upload",

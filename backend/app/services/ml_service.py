@@ -18,6 +18,8 @@ from app.schemas.prediction import PredictionInput, PredictionResponse
 
 logger = logging.getLogger("ml_service")
 
+FALLBACK_RETRY_INTERVAL_SECONDS = 5.0
+
 
 @dataclass(frozen=True)
 class ModelSnapshot:
@@ -39,6 +41,8 @@ class MLService:
         self.requested_version: Optional[str] = None
         self._manifest_mtime_ns: Optional[int] = None
         self._manifest_version: Optional[str] = None
+        self._fallback_manifest_mtime_ns: Optional[int] = None
+        self._fallback_retry_after: float = 0.0
         self.load_active_model(raise_on_missing=False)
 
     @property
@@ -204,6 +208,8 @@ class MLService:
             if manifest_matches_loaded:
                 self._manifest_mtime_ns = pre_manifest_mtime_ns
                 self._manifest_version = version
+                self._fallback_manifest_mtime_ns = None
+                self._fallback_retry_after = 0.0
             else:
                 # Dejar mtime sin cachear si otro worker publicó un manifiesto nuevo durante la carga
                 self._manifest_mtime_ns = None
@@ -216,10 +222,12 @@ class MLService:
 
     def sync_active_model_if_changed(self) -> bool:
         """
-        Sincronización multi-worker segura frente a publicaciones concurrentes (Qodo Finding #1):
-        - Ruta rápida O(1) con stat(active_version.json).
-        - Ruta lenta serializada con `_sync_lock` para evitar instalaciones de snapshots fuera de orden
-          y detectar cambios del manifiesto ocurridos durante la carga (reintentando automáticamente).
+        Sincronización multi-worker segura frente a publicaciones concurrentes y fallbacks (Qodo Finding #1):
+        - Ruta rápida O(1) con stat(active_version.json), incluyendo backoff acotado cuando
+          el manifiesto apunta a un artefacto ausente para no recargar 3x en cada petición.
+        - Ruta lenta serializada con `_sync_lock`: reintenta inmediatamente SOLO si el manifiesto
+          cambió durante la lectura o carga; si el manifiesto no cambió y cayó en fallback,
+          registra backoff permitiendo recuperación inmediata ante un nuevo manifiesto o periódica si reaparece el archivo.
         """
         active_version_file = settings.ARTIFACTS_DIR / "active_version.json"
         try:
@@ -229,6 +237,13 @@ class MLService:
 
         snap = self._snapshot
         if snap is not None and self._manifest_mtime_ns == fast_mtime_ns:
+            return False
+        if (
+            snap is not None
+            and snap.is_fallback
+            and self._fallback_manifest_mtime_ns == fast_mtime_ns
+            and time.monotonic() < self._fallback_retry_after
+        ):
             return False
 
         reloaded_any = False
@@ -241,6 +256,13 @@ class MLService:
 
                 snap = self._snapshot
                 if snap is not None and self._manifest_mtime_ns == observed_mtime_ns:
+                    return reloaded_any
+                if (
+                    snap is not None
+                    and snap.is_fallback
+                    and self._fallback_manifest_mtime_ns == observed_mtime_ns
+                    and time.monotonic() < self._fallback_retry_after
+                ):
                     return reloaded_any
 
                 try:
@@ -263,6 +285,8 @@ class MLService:
                     with self._lock:
                         self._manifest_mtime_ns = observed_mtime_ns
                         self._manifest_version = manifest_version
+                        self._fallback_manifest_mtime_ns = None
+                        self._fallback_retry_after = 0.0
                     return reloaded_any
 
                 logger.info(
@@ -277,9 +301,27 @@ class MLService:
                 )
                 reloaded_any = True
 
-                # Si el manifiesto no cambió durante la carga, terminamos sincronizados; si cambió, reintentar
+                # 1. Sincronización exacta completada
                 if self._manifest_mtime_ns == observed_mtime_ns:
                     return True
+
+                # 2. Distinguir cambio real del manifiesto durante la carga vs artefacto objetivo ausente (fallback)
+                try:
+                    post_load_mtime_ns = os.stat(active_version_file).st_mtime_ns
+                except OSError:
+                    return reloaded_any
+
+                if post_load_mtime_ns != observed_mtime_ns:
+                    # Otro worker publicó un manifiesto más reciente durante la carga -> reintentar inmediatamente
+                    continue
+
+                # El manifiesto NO cambió, pero el artefacto objetivo no estaba disponible (modo fallback):
+                # aplicar backoff para servir el respaldo en memoria sin recargar 3x en cada petición.
+                if self._snapshot is not None and self._snapshot.is_fallback:
+                    with self._lock:
+                        self._fallback_manifest_mtime_ns = observed_mtime_ns
+                        self._fallback_retry_after = time.monotonic() + FALLBACK_RETRY_INTERVAL_SECONDS
+                return reloaded_any
 
         return reloaded_any
 

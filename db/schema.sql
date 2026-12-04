@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS predictions (
     predicted_class VARCHAR(10) NULL CHECK (predicted_class IS NULL OR predicted_class IN ('>50K', '<=50K')),
     actual_class VARCHAR(10) NULL CHECK (actual_class IS NULL OR actual_class IN ('>50K', '<=50K')),
     actual_income_usd DOUBLE PRECISION NULL CHECK (actual_income_usd IS NULL OR actual_income_usd >= 0.0),
+    validated_at TIMESTAMPTZ NULL,
     probability DOUBLE PRECISION NULL CHECK (probability IS NULL OR (probability >= 0.0 AND probability <= 1.0)),
     latency_ms DOUBLE PRECISION NULL CHECK (latency_ms IS NULL OR latency_ms >= 0.0),
     source VARCHAR(20) NOT NULL DEFAULT 'prediction' CHECK (source IN ('prediction', 'csv_upload')),
@@ -102,8 +103,9 @@ CREATE INDEX IF NOT EXISTS idx_predictions_model_version ON predictions (model_v
 -- Optimización de filtrado por origen (prediction vs csv_upload)
 CREATE INDEX IF NOT EXISTS idx_predictions_source ON predictions (source);
 
--- Optimización de búsqueda de registros entrenables (actual_class IS NOT NULL)
+-- Optimización de búsqueda y ordenamiento por fecha de validación (ventana acotada)
 CREATE INDEX IF NOT EXISTS idx_predictions_actual_class_not_null ON predictions (id) WHERE actual_class IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_predictions_validated_at_desc ON predictions (validated_at DESC, id DESC) WHERE actual_class IS NOT NULL;
 
 -- Optimización de deduplicación por hash SHA-256
 CREATE INDEX IF NOT EXISTS idx_predictions_row_hash ON predictions (row_hash) WHERE row_hash IS NOT NULL;

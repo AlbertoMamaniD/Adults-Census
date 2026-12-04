@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.exc import IntegrityError
@@ -94,6 +95,7 @@ def update_prediction_actual_class(
 
     record.actual_class = payload.actual_class
     record.actual_income_usd = round(float(payload.actual_income_usd), 2) if payload.actual_income_usd is not None else None
+    record.validated_at = datetime.now(timezone.utc)
     if isinstance(record.input_data, dict):
         try:
             record.row_hash = compute_record_hash(record.input_data, payload.actual_class)

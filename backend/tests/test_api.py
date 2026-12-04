@@ -1358,45 +1358,58 @@ class TestRobustBackendAPI(unittest.TestCase):
         self.assertEqual(r_up.status_code, 409)
 
     def test_33_manifest_race_during_load_and_bounded_retrain_window(self):
-        """Qodo Follow-up #1 y #4: No cachear mtime nuevo si el manifiesto cambia durante carga y acotar retrain sin bloquearlo."""
+        """Qodo Follow-ups #1, #5 y #6: Autocontenido — verifica race del manifiesto, backoff en fallback y orden por validated_at."""
+        from datetime import datetime, timedelta, timezone
         from unittest.mock import patch
         import joblib
         from app.services import retrain_service as rs
 
-        models = [m for m in self.client.get("/api/v1/models").json() if m["can_activate"]]
-        self.assertGreaterEqual(len(models), 2)
-        v_old = min(models, key=lambda m: m["model_version"])
-        v_new = max(models, key=lambda m: m["model_version"])
+        v_old = "v20261117002816"
+        v_new = "v20991231235959_test33"
+        v_missing = "v20991231235959_missing_test33"
 
-        manifest_path = settings.ARTIFACTS_DIR / "active_version.json"
+        artifacts_dir = settings.ARTIFACTS_DIR
+        src_model = artifacts_dir / f"model_{v_old}.joblib"
+        src_meta = artifacts_dir / f"metadata_{v_old}.json"
+        new_model = artifacts_dir / f"model_{v_new}.joblib"
+        new_meta = artifacts_dir / f"metadata_{v_new}.json"
+        manifest_path = artifacts_dir / "active_version.json"
+
         orig_bytes = manifest_path.read_bytes()
         orig_ver = ml_service.model_version
         orig_joblib_load = joblib.load
         bumped = {"done": False}
+        created_pred_ids = []
+
+        # Crear fixture autocontenido de segunda versión de modelo en disco
+        shutil.copyfile(src_model, new_model)
+        meta_obj = json.loads(src_meta.read_text(encoding="utf-8"))
+        meta_obj["model_version"] = v_new
+        meta_obj["threshold"] = 0.65
+        new_meta.write_text(json.dumps(meta_obj), encoding="utf-8")
 
         try:
-            # Preparar manifiesto apuntando a v_old
+            # 1. Simular cambio concurrente de manifiesto JUSTO durante joblib.load de v_old
             manifest_path.write_text(
                 json.dumps({
-                    "model_version": v_old["model_version"],
-                    "model_file": f"model_{v_old['model_version']}.joblib",
-                    "metadata_file": f"metadata_{v_old['model_version']}.json",
-                    "threshold": v_old["threshold"],
+                    "model_version": v_old,
+                    "model_file": f"model_{v_old}.joblib",
+                    "metadata_file": f"metadata_{v_old}.json",
+                    "threshold": 0.77,
                 }),
                 encoding="utf-8",
             )
 
-            # Simular que OTRO worker publica v_new JUSTO mientras joblib.load está leyendo v_old
             def racing_load(path, *args, **kwargs):
                 res = orig_joblib_load(path, *args, **kwargs)
-                if not bumped["done"] and v_old["model_version"] in str(path):
+                if not bumped["done"] and v_old in str(path):
                     bumped["done"] = True
                     manifest_path.write_text(
                         json.dumps({
-                            "model_version": v_new["model_version"],
-                            "model_file": f"model_{v_new['model_version']}.joblib",
-                            "metadata_file": f"metadata_{v_new['model_version']}.json",
-                            "threshold": v_new["threshold"],
+                            "model_version": v_new,
+                            "model_file": f"model_{v_new}.joblib",
+                            "metadata_file": f"metadata_{v_new}.json",
+                            "threshold": 0.65,
                         }),
                         encoding="utf-8",
                     )
@@ -1405,26 +1418,114 @@ class TestRobustBackendAPI(unittest.TestCase):
                 return res
 
             with patch.object(joblib, "load", side_effect=racing_load):
-                ml_service.load_active_model(target_version=v_old["model_version"], raise_on_missing=True)
+                ml_service.load_active_model(target_version=v_old, raise_on_missing=True)
 
-            # El mtime nuevo NO debió haberse cacheado junto al snapshot viejo
             self.assertIsNone(ml_service._manifest_mtime_ns)
-            # La siguiente sincronización debe detectar y cargar v_new inmediatamente
             synced = ml_service.sync_active_model_if_changed()
             self.assertTrue(synced)
-            self.assertEqual(ml_service.model_version, v_new["model_version"])
-        finally:
-            manifest_path.write_bytes(orig_bytes)
+            self.assertEqual(ml_service.model_version, v_new)
+
+            # 2. Qodo #1: Si el manifiesto apunta a un artefacto ausente, fallback debe intentar UNA sola vez (no 3x) y aplicar backoff
+            manifest_path.write_text(
+                json.dumps({
+                    "model_version": v_missing,
+                    "model_file": f"model_{v_missing}.joblib",
+                    "metadata_file": f"metadata_{v_missing}.json",
+                    "threshold": 0.77,
+                }),
+                encoding="utf-8",
+            )
             st = os.stat(manifest_path)
             os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 20_000_000))
-            ml_service.load_active_model(target_version=orig_ver, raise_on_missing=False)
 
-        # Qodo Follow-up #4: Si la BD excede MAX_TOTAL_VALIDATED_ROWS, carga las N más recientes sin lanzar error
-        with patch.object(rs, "MAX_TOTAL_VALIDATED_ROWS", 25):
-            df_capped, target_capped, n_used, _, _ = rs._load_validated_training_dataframe_from_db()
-            self.assertEqual(n_used, 25)
-            self.assertEqual(len(df_capped), 25)
-            self.assertEqual(len(target_capped), 25)
+            with patch.object(ml_service, "load_active_model", wraps=ml_service.load_active_model) as spy_load:
+                ml_service.sync_active_model_if_changed()
+                self.assertEqual(spy_load.call_count, 1, "Fallback con manifiesto intacto no debe recargar 3 veces")
+                self.assertTrue(ml_service.is_fallback)
+                # Llamada inmediata subsecuente debe servirse desde memoria por backoff (0 recargas extra)
+                second = ml_service.sync_active_model_if_changed()
+                self.assertFalse(second)
+                self.assertEqual(spy_load.call_count, 1)
+
+            # 3. Qodo #5 y #6: Crear 30 filas autocontenidas; validar una fila antigua al FINAL y confirmar
+            # que al acotar la ventana a 25 filas se incluya la recién validada (orden por validated_at DESC)
+            base_time = datetime.now(timezone.utc) - timedelta(days=5)
+            with SessionLocal() as db:
+                # Fila más antigua (creada hace 10 días), inicialmente sin validar
+                old_pred = Prediction(
+                    created_at=base_time - timedelta(days=5),
+                    model_version=v_old,
+                    input_data={
+                        "age": 88, "workclass": "Private", "education_num": 14,
+                        "marital_status": "Married-civ-spouse", "occupation": "Exec-managerial",
+                        "relationship": "Husband", "race": "White", "sex": "Male",
+                        "capital_gain": 9999.0, "capital_loss": 0.0, "hours_per_week": 50,
+                        "native_country": "United-States",
+                    },
+                    predicted_class=">50K",
+                    actual_class=None,
+                    validated_at=None,
+                    probability=0.95,
+                    latency_ms=5.0,
+                    source="prediction",
+                )
+                db.add(old_pred)
+                db.flush()
+                created_pred_ids.append(old_pred.id)
+
+                # 29 filas posteriores validadas hace 2 días
+                for idx in range(29):
+                    rec = Prediction(
+                        created_at=base_time + timedelta(minutes=idx),
+                        model_version=None,
+                        input_data={
+                            "age": 25 + (idx % 30), "workclass": "Private", "education_num": 10 + (idx % 5),
+                            "marital_status": "Married-civ-spouse", "occupation": "Prof-specialty",
+                            "relationship": "Husband", "race": "White", "sex": "Male",
+                            "capital_gain": 0.0, "capital_loss": 0.0, "hours_per_week": 40,
+                            "native_country": "United-States",
+                        },
+                        predicted_class=None,
+                        actual_class=">50K" if idx % 2 == 0 else "<=50K",
+                        validated_at=base_time + timedelta(days=3, minutes=idx),
+                        probability=None,
+                        latency_ms=None,
+                        source="csv_upload",
+                        row_hash=f"test33_hash_{idx:056d}",
+                    )
+                    db.add(rec)
+                    db.flush()
+                    created_pred_ids.append(rec.id)
+                db.commit()
+                old_pred_id = old_pred.id
+
+            # Validar manualmente HOY la fila antigua (ID más bajo, pero validated_at más reciente)
+            patch_resp = self.client.patch(
+                f"/api/v1/history/{old_pred_id}/actual",
+                json={"actual_income_usd": 75000.0},
+                headers=self.auth_headers,
+            )
+            self.assertEqual(patch_resp.status_code, 200)
+
+            with patch.object(rs, "MAX_TOTAL_VALIDATED_ROWS", 25):
+                df_capped, target_capped, n_used, _, _ = rs._load_validated_training_dataframe_from_db()
+                self.assertEqual(n_used, 25)
+                self.assertEqual(len(df_capped), 25)
+                self.assertEqual(len(target_capped), 25)
+                # La predicción antigua recién validada (age=88, capital_gain=9999) DEBE estar en la ventana
+                self.assertTrue(((df_capped["age"] == 88) & (df_capped["capital_gain"] == 9999.0)).any())
+        finally:
+            if created_pred_ids:
+                with SessionLocal() as db:
+                    db.query(Prediction).filter(Prediction.id.in_(created_pred_ids)).delete(synchronize_session=False)
+                    db.commit()
+            for p_tmp in (new_model, new_meta):
+                if p_tmp.exists():
+                    p_tmp.unlink()
+            manifest_path.write_bytes(orig_bytes)
+            st = os.stat(manifest_path)
+            os.utime(manifest_path, ns=(st.st_atime_ns, st.st_mtime_ns + 30_000_000))
+            ml_service.load_active_model(target_version=orig_ver, raise_on_missing=False)
 
 
 if __name__ == "__main__":
