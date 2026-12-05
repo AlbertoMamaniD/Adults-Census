@@ -452,14 +452,25 @@ def ensure_postgres_schema_migrated(engine: Engine, repo_root: Path) -> None:
 
     # Paso C: En instalaciones parciales donde se crearon tablas nuevas y ya se migraron las heredadas,
     # ejecutar schema.sql al final para garantizar índices base (GIN, single-active) y políticas RLS.
-    if created_partial_tables and schema_path.exists():
+    # Cualquier fallo en esta fase debe abortar el arranque preservando la excepción original, aunque
+    # las columnas y el índice CSV ya existan (Qodo PR #7 Follow-up #1).
+    if created_partial_tables:
+        if not schema_path.exists():
+            raise FileNotFoundError(
+                f"No se encontró el script base '{schema_path}' para completar índices y políticas RLS "
+                "tras crear tablas faltantes en una instalación parcial."
+            )
         schema_sql = schema_path.read_text(encoding="utf-8")
         try:
             logger.info("Completando índices base y políticas RLS con '%s'...", schema_path.name)
             _execute_pg_sql_script(engine, schema_sql)
         except Exception as post_schema_err:
-            last_mig_err = post_schema_err
             logger.exception("No se pudo completar %s tras migración parcial: %s", schema_path.name, post_schema_err)
+            raise RuntimeError(
+                f"Error al completar la aplicación final de 'db/{schema_path.name}' tras migración parcial; "
+                "índices base o políticas RLS podrían quedar ausentes. "
+                f"Aplique 'db/{schema_path.name}' manualmente antes de iniciar."
+            ) from post_schema_err
 
     with engine.connect() as conn:
         remaining_gaps = _inspect_pg_schema_gaps(conn)

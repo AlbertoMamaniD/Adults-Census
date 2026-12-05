@@ -1790,6 +1790,26 @@ class TestRobustBackendAPI(unittest.TestCase):
         self.assertIn("ADD COLUMN IF NOT EXISTS source", executed_scripts[1])
         self.assertIn("ENABLE ROW LEVEL SECURITY", executed_scripts[2])
 
+        # 2d. Qodo Final Follow-up #1: Si falla el replay final de schema.sql en Paso C, debe abortar
+        # el arranque preservando la excepción original aunque las columnas e índice CSV ya existan
+        fail_replay_states = iter([
+            {"missing_tables": {"training_datasets"}, "predictions_missing": {"source"}},
+            {"predictions_missing": {"source"}},
+            {},
+        ])
+        replay_call_idx = {"n": 0}
+        def _exec_fail_on_third(_e, _sql):
+            replay_call_idx["n"] += 1
+            if replay_call_idx["n"] == 3:
+                raise PermissionError("must be owner of table predictions for RLS")
+
+        with patch.object(pg_migrations, "_inspect_pg_schema_gaps", side_effect=lambda _c: next(fail_replay_states)), \
+             patch.object(pg_migrations, "_execute_pg_sql_script", side_effect=_exec_fail_on_third):
+            with self.assertRaises(RuntimeError) as ctx_replay:
+                pg_migrations.ensure_postgres_schema_migrated(fake_partial_engine, settings.REPO_ROOT)
+            self.assertIn("schema.sql", str(ctx_replay.exception))
+            self.assertIsInstance(ctx_replay.exception.__cause__, PermissionError)
+
         # 3. Finding #5 + Follow-up #5: Validación estricta del índice único parcial CSV
         all_cols = mr_full_cols + pred_full_cols + td_full_cols
         missing_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, []))
