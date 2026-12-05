@@ -1718,8 +1718,10 @@ class TestRobustBackendAPI(unittest.TestCase):
         )
 
         # 2. Finding #1b: Base PostgreSQL parcialmente inicializada (falta solo training_datasets)
+        mr_full_cols = [
+            ("model_runs", c, "NO") for c in pg_migrations.REQUIRED_MODEL_RUNS_COLS
+        ]
         pred_full_cols = [
-            ("model_runs", "id", "NO"),
             ("predictions", "id", "NO"),
             ("predictions", "created_at", "NO"),
             ("predictions", "model_version", "YES"),
@@ -1740,20 +1742,93 @@ class TestRobustBackendAPI(unittest.TestCase):
                 "WHERE (((source)::text = 'csv_upload'::text) AND (row_hash IS NOT NULL))",
             )
         ]
-        partial_table_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(pred_full_cols, valid_csv_idx))
+        partial_table_gaps = pg_migrations._inspect_pg_schema_gaps(
+            _make_fake_conn(mr_full_cols + pred_full_cols, valid_csv_idx)
+        )
         self.assertEqual(partial_table_gaps.get("missing_tables"), {"training_datasets"})
 
-        # 3. Finding #5: Columnas completas pero falta el índice único parcial CSV -> debe detectarse como gap
+        # 2b. Qodo Follow-up #6: Tabla model_runs existente pero incompleta (sin is_active ni metrics) debe fallar en arranque
+        incomplete_mr_cols = [
+            ("model_runs", c, "NO")
+            for c in pg_migrations.REQUIRED_MODEL_RUNS_COLS
+            if c not in ("is_active", "metrics")
+        ]
         td_full_cols = [
             ("training_datasets", c, "NO") for c in pg_migrations.REQUIRED_TRAINING_DATASETS_COLS
         ]
-        all_cols = pred_full_cols + td_full_cols
+        mr_gaps = pg_migrations._inspect_pg_schema_gaps(
+            _make_fake_conn(incomplete_mr_cols + pred_full_cols + td_full_cols, valid_csv_idx)
+        )
+        self.assertEqual(mr_gaps.get("model_runs_missing"), {"is_active", "metrics"})
+        fake_mr_engine = MagicMock()
+        fake_mr_engine.dialect.name = "postgresql"
+        fake_mr_engine.connect.return_value.__enter__.return_value = _make_fake_conn(
+            incomplete_mr_cols + pred_full_cols + td_full_cols, valid_csv_idx
+        )
+        with self.assertRaises(RuntimeError) as ctx_mr:
+            pg_migrations.ensure_postgres_schema_migrated(fake_mr_engine, settings.REPO_ROOT)
+        self.assertIn("model_runs_missing", str(ctx_mr.exception))
+        self.assertIn("is_active", str(ctx_mr.exception))
+
+        # 2c. Qodo Follow-up #1: Instalación parcial (falta training_datasets + predictions heredada sin source)
+        # debe crear primero SOLO la tabla faltante, luego ejecutar migration_evaluacion_final.sql y finalmente schema.sql
+        executed_scripts = []
+        inspect_states = iter([
+            {"missing_tables": {"training_datasets"}, "predictions_missing": {"source"}, "predictions_missing_indexes": {"uq_predictions_csv_row_hash"}},
+            {"predictions_missing": {"source"}, "predictions_missing_indexes": {"uq_predictions_csv_row_hash"}},
+            {},
+        ])
+        fake_partial_engine = MagicMock()
+        fake_partial_engine.dialect.name = "postgresql"
+        fake_partial_engine.connect.return_value.__enter__.return_value = MagicMock()
+        with patch.object(pg_migrations, "_inspect_pg_schema_gaps", side_effect=lambda _c: next(inspect_states)), \
+             patch.object(pg_migrations, "_execute_pg_sql_script", side_effect=lambda _e, sql: executed_scripts.append(sql)):
+            pg_migrations.ensure_postgres_schema_migrated(fake_partial_engine, settings.REPO_ROOT)
+        self.assertEqual(len(executed_scripts), 3)
+        self.assertIn("CREATE TABLE IF NOT EXISTS training_datasets", executed_scripts[0])
+        self.assertNotIn("idx_predictions_source", executed_scripts[0], "Paso A no debe crear índices sobre predictions heredada")
+        self.assertIn("ADD COLUMN IF NOT EXISTS source", executed_scripts[1])
+        self.assertIn("ENABLE ROW LEVEL SECURITY", executed_scripts[2])
+
+        # 3. Finding #5 + Follow-up #5: Validación estricta del índice único parcial CSV
+        all_cols = mr_full_cols + pred_full_cols + td_full_cols
         missing_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, []))
         self.assertEqual(
             missing_idx_gaps.get("predictions_missing_indexes"),
             {"uq_predictions_csv_row_hash"},
         )
-        # Con el índice único parcial presente, no debe haber gaps
+        # Un índice único más restrictivo (con condición extra actual_class = '>50K') NO es compatible y debe rechazarse
+        stricter_idx = [
+            (
+                "uq_predictions_csv_row_hash_strict",
+                "CREATE UNIQUE INDEX uq_predictions_csv_row_hash_strict ON public.predictions USING btree (row_hash) "
+                "WHERE (((source)::text = 'csv_upload'::text) AND (row_hash IS NOT NULL) AND ((actual_class)::text = '>50K'::text))",
+            )
+        ]
+        stricter_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, stricter_idx))
+        self.assertEqual(
+            stricter_gaps.get("predictions_missing_indexes"),
+            {"uq_predictions_csv_row_hash"},
+        )
+        # Disyunción OR también debe rechazarse
+        self.assertFalse(
+            pg_migrations._has_csv_row_hash_unique_index([
+                "CREATE UNIQUE INDEX uq_or ON public.predictions USING btree (row_hash) "
+                "WHERE (((source)::text = 'csv_upload'::text) OR (row_hash IS NOT NULL))"
+            ])
+        )
+        # Índice único completo o más amplio sobre (row_hash) sí es inferible por PostgreSQL
+        self.assertTrue(
+            pg_migrations._has_csv_row_hash_unique_index([
+                "CREATE UNIQUE INDEX uq_all ON public.predictions USING btree (row_hash)"
+            ])
+        )
+        self.assertTrue(
+            pg_migrations._has_csv_row_hash_unique_index([
+                "CREATE UNIQUE INDEX uq_nn ON public.predictions USING btree (row_hash) WHERE (row_hash IS NOT NULL)"
+            ])
+        )
+        # Con el índice único parcial estándar de Supabase presente, no debe haber gaps
         complete_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, valid_csv_idx))
         self.assertEqual(complete_gaps, {})
 
