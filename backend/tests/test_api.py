@@ -1701,14 +1701,17 @@ class TestRobustBackendAPI(unittest.TestCase):
             if rls_rows is None:
                 rls_rows = [(t, True) for t in present_tbls]
             if pol_rows is None:
-                pol_rows = [(t, f"service_access_{t}") for t in present_tbls]
+                pol_rows = [
+                    (t, f"service_access_{t}", "PERMISSIVE", ["public"], "ALL", "true", "true")
+                    for t in present_tbls
+                ]
 
             def _exec(stmt, *args, **kwargs):
                 sql_str = str(stmt)
                 res = MagicMock()
                 if "information_schema.columns" in sql_str:
                     res.fetchall.return_value = col_rows
-                elif "pg_indexes" in sql_str:
+                elif "pg_index" in sql_str:
                     res.fetchall.return_value = idx_rows
                 elif "relrowsecurity" in sql_str:
                     res.fetchall.return_value = rls_rows
@@ -1745,40 +1748,86 @@ class TestRobustBackendAPI(unittest.TestCase):
             ("predictions", "source", "NO"),
             ("predictions", "row_hash", "YES"),
         ]
+        # (tablename, indexname, indisunique, indisvalid, indisready, indexdef)
         full_valid_indexes = [
             (
                 "model_runs",
                 "uq_model_runs_single_active",
+                True,
+                True,
+                True,
                 "CREATE UNIQUE INDEX uq_model_runs_single_active ON public.model_runs USING btree (is_active) WHERE (is_active = true)",
+            ),
+            (
+                "model_runs",
+                "idx_model_runs_is_active",
+                False,
+                True,
+                True,
+                "CREATE INDEX idx_model_runs_is_active ON public.model_runs USING btree (is_active) WHERE (is_active = true)",
             ),
             (
                 "predictions",
                 "idx_predictions_created_at_desc",
+                False,
+                True,
+                True,
                 "CREATE INDEX idx_predictions_created_at_desc ON public.predictions USING btree (created_at DESC)",
             ),
             (
                 "predictions",
                 "idx_predictions_model_version",
+                False,
+                True,
+                True,
                 "CREATE INDEX idx_predictions_model_version ON public.predictions USING btree (model_version)",
             ),
             (
                 "predictions",
                 "idx_predictions_source",
+                False,
+                True,
+                True,
                 "CREATE INDEX idx_predictions_source ON public.predictions USING btree (source)",
             ),
             (
                 "predictions",
+                "idx_predictions_actual_class_not_null",
+                False,
+                True,
+                True,
+                "CREATE INDEX idx_predictions_actual_class_not_null ON public.predictions USING btree (id) WHERE (actual_class IS NOT NULL)",
+            ),
+            (
+                "predictions",
                 "idx_predictions_effective_validated_desc",
+                False,
+                True,
+                True,
                 "CREATE INDEX idx_predictions_effective_validated_desc ON public.predictions USING btree (COALESCE(validated_at, created_at) DESC, id DESC) WHERE (actual_class IS NOT NULL)",
             ),
             (
                 "predictions",
+                "idx_predictions_row_hash",
+                False,
+                True,
+                True,
+                "CREATE INDEX idx_predictions_row_hash ON public.predictions USING btree (row_hash) WHERE (row_hash IS NOT NULL)",
+            ),
+            (
+                "predictions",
                 "idx_predictions_input_data_gin",
+                False,
+                True,
+                True,
                 "CREATE INDEX idx_predictions_input_data_gin ON public.predictions USING gin (input_data)",
             ),
             (
                 "predictions",
                 "uq_predictions_csv_row_hash",
+                True,
+                True,
+                True,
                 "CREATE UNIQUE INDEX uq_predictions_csv_row_hash ON public.predictions USING btree (row_hash) "
                 "WHERE (((source)::text = 'csv_upload'::text) AND (row_hash IS NOT NULL))",
             ),
@@ -1845,6 +1894,7 @@ class TestRobustBackendAPI(unittest.TestCase):
         replay_gaps = pg_migrations._inspect_pg_schema_gaps(incomplete_replay_conn)
         self.assertIn("base_indexes_missing", replay_gaps)
         self.assertIn("uq_model_runs_single_active", replay_gaps["base_indexes_missing"])
+        self.assertIn("idx_predictions_row_hash", replay_gaps["base_indexes_missing"])
         self.assertIn("rls_disabled_tables", replay_gaps)
         self.assertIn("rls_missing_policies", replay_gaps)
 
@@ -1871,6 +1921,61 @@ class TestRobustBackendAPI(unittest.TestCase):
         self.assertIn("schema.sql", replay_attempts[0])
         self.assertIn("schema.sql", replay_attempts[1])
 
+        # 2e. Qodo Follow-up #7: Índice con el mismo nombre 'uq_model_runs_single_active' pero definición
+        # errónea (no-unique o sin WHERE is_active = true) debe detectarse como incompatible y reemplazarse con DROP INDEX
+        bad_single_active_indexes = [
+            (
+                "model_runs",
+                "uq_model_runs_single_active",
+                False,
+                True,
+                True,
+                "CREATE INDEX uq_model_runs_single_active ON public.model_runs USING btree (is_active)",
+            )
+            if row[1] == "uq_model_runs_single_active" else row
+            for row in full_valid_indexes
+        ]
+        bad_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, bad_single_active_indexes))
+        self.assertIn("uq_model_runs_single_active", bad_idx_gaps.get("incompatible_indexes", set()))
+        self.assertIn("uq_model_runs_single_active", bad_idx_gaps.get("base_indexes_missing", set()))
+
+        repair_batches = []
+        repair_states = iter([bad_idx_gaps, {}])
+        with patch.object(pg_migrations, "_inspect_pg_schema_gaps", side_effect=lambda _c: next(repair_states)), \
+             patch.object(pg_migrations, "_execute_pg_sql_scripts", side_effect=lambda _e, scripts: repair_batches.append(scripts)):
+            pg_migrations.ensure_postgres_schema_migrated(fake_partial_engine, settings.REPO_ROOT)
+        self.assertEqual(len(repair_batches), 1)
+        repair_sqls = "\n".join(sql for _, sql in repair_batches[0])
+        self.assertIn("DROP INDEX IF EXISTS uq_model_runs_single_active;", repair_sqls)
+        self.assertIn("CREATE UNIQUE INDEX IF NOT EXISTS uq_model_runs_single_active", repair_sqls)
+
+        # 2f. Qodo Follow-up #8: Política ajena de solo lectura o política service_access_* con cmd='SELECT'
+        # NO debe satisfacer la verificación RLS y debe reemplazarse con DROP POLICY antes de schema.sql
+        readonly_unrelated_pols = [
+            ("model_runs", "service_access_model_runs", "PERMISSIVE", ["public"], "ALL", "true", "true"),
+            ("predictions", "readonly_public_predictions", "PERMISSIVE", ["public"], "SELECT", "true", None),
+            ("training_datasets", "service_access_training_datasets", "PERMISSIVE", ["public"], "SELECT", "true", None),
+        ]
+        pol_gaps = pg_migrations._inspect_pg_schema_gaps(
+            _make_fake_conn(all_cols, full_valid_indexes, pol_rows=readonly_unrelated_pols)
+        )
+        self.assertEqual(pol_gaps.get("rls_missing_policies"), {"predictions"})
+        self.assertEqual(pol_gaps.get("rls_incompatible_policies"), {"training_datasets"})
+
+        pol_repair_batches = []
+        pol_states = iter([pol_gaps, {}])
+        with patch.object(pg_migrations, "_inspect_pg_schema_gaps", side_effect=lambda _c: next(pol_states)), \
+             patch.object(pg_migrations, "_execute_pg_sql_scripts", side_effect=lambda _e, scripts: pol_repair_batches.append(scripts)):
+            pg_migrations.ensure_postgres_schema_migrated(fake_partial_engine, settings.REPO_ROOT)
+        pol_repair_sql = "\n".join(sql for _, sql in pol_repair_batches[0])
+        self.assertIn("DROP POLICY IF EXISTS service_access_training_datasets ON training_datasets;", pol_repair_sql)
+        self.assertIn("CREATE POLICY service_access_predictions ON predictions FOR ALL", pol_repair_sql)
+
+        # 2g. Qodo Follow-up #9: Ausencia de idx_predictions_row_hash debe producir gap y disparar replay de schema.sql
+        without_row_hash_idx = [row for row in full_valid_indexes if row[1] != "idx_predictions_row_hash"]
+        row_hash_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, without_row_hash_idx))
+        self.assertEqual(row_hash_gaps.get("base_indexes_missing"), {"idx_predictions_row_hash"})
+
         # 3. Finding #5 + Follow-up #5: Validación estricta del índice único parcial CSV
         base_only_indexes = [row for row in full_valid_indexes if row[1] != "uq_predictions_csv_row_hash"]
         missing_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, base_only_indexes))
@@ -1883,6 +1988,9 @@ class TestRobustBackendAPI(unittest.TestCase):
             (
                 "predictions",
                 "uq_predictions_csv_row_hash_strict",
+                True,
+                True,
+                True,
                 "CREATE UNIQUE INDEX uq_predictions_csv_row_hash_strict ON public.predictions USING btree (row_hash) "
                 "WHERE (((source)::text = 'csv_upload'::text) AND (row_hash IS NOT NULL) AND ((actual_class)::text = '>50K'::text))",
             )
