@@ -129,23 +129,23 @@ ALTER TABLE IF EXISTS model_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS predictions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS training_datasets ENABLE ROW LEVEL SECURITY;
 
--- Políticas permisivas por defecto para el backend de servicio
+-- Políticas permisivas por defecto para el backend de servicio (acotadas al esquema activo)
 DO $$
 BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_policies WHERE tablename = 'model_runs' AND policyname = 'service_access_model_runs'
+        SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'model_runs' AND policyname = 'service_access_model_runs'
     ) THEN
         CREATE POLICY service_access_model_runs ON model_runs FOR ALL USING (true) WITH CHECK (true);
     END IF;
 
     IF NOT EXISTS (
-        SELECT 1 FROM pg_policies WHERE tablename = 'predictions' AND policyname = 'service_access_predictions'
+        SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'predictions' AND policyname = 'service_access_predictions'
     ) THEN
         CREATE POLICY service_access_predictions ON predictions FOR ALL USING (true) WITH CHECK (true);
     END IF;
 
     IF NOT EXISTS (
-        SELECT 1 FROM pg_policies WHERE tablename = 'training_datasets' AND policyname = 'service_access_training_datasets'
+        SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'training_datasets' AND policyname = 'service_access_training_datasets'
     ) THEN
         CREATE POLICY service_access_training_datasets ON training_datasets FOR ALL USING (true) WITH CHECK (true);
     END IF;

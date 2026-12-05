@@ -83,6 +83,19 @@ EXPECTED_SERVICE_POLICIES: Dict[str, str] = {
     "training_datasets": "service_access_training_datasets",
 }
 
+CANONICAL_INDEX_OWNERS: Dict[str, str] = {
+    "uq_model_runs_single_active": "model_runs",
+    "idx_model_runs_is_active": "model_runs",
+    "idx_predictions_created_at_desc": "predictions",
+    "idx_predictions_model_version": "predictions",
+    "idx_predictions_source": "predictions",
+    "idx_predictions_actual_class_not_null": "predictions",
+    "idx_predictions_effective_validated_desc": "predictions",
+    "idx_predictions_row_hash": "predictions",
+    "idx_predictions_input_data_gin": "predictions",
+    "uq_predictions_csv_row_hash": "predictions",
+}
+
 # DDL aislado de creación de cada tabla faltante (sin índices sobre tablas heredadas preexistentes)
 # para ejecutarse dentro de la misma transacción atómica antes de migration_evaluacion_final.sql y schema.sql.
 _MISSING_TABLE_CREATE_DDL: Dict[str, str] = {
@@ -305,14 +318,16 @@ def _has_csv_row_hash_unique_index(index_defs: Iterable[str]) -> bool:
 
 def _matches_required_index(expected_name: str, is_unique_flag: bool, indexdef: str) -> bool:
     """
-    Valida la definición real (unicidad, método, columnas y predicado) de cada índice
-    requerido por `db/schema.sql`, sin confiar jamás en el nombre del índice por sí solo.
+    Valida la definición real (unicidad estricta, método, columnas y predicado exacto) de cada
+    índice requerido por `db/schema.sql`, sin confiar jamás en el nombre del índice por sí solo.
+    Los índices ordinarios exigen ser NO-únicos; los índices parciales exigen su cláusula WHERE.
     """
     parsed = _parse_indexdef(indexdef)
     if not parsed:
         return False
     def_unique, method, keys, where = parsed
     is_unique = bool(is_unique_flag and def_unique)
+    is_non_unique = (not is_unique_flag) and (not def_unique)
     where_norm = _normalize_sql_expr(where)
 
     if expected_name == "uq_model_runs_single_active":
@@ -325,26 +340,30 @@ def _matches_required_index(expected_name: str, is_unique_flag: bool, indexdef: 
         )
     if expected_name == "idx_model_runs_is_active":
         return (
-            method == "btree"
+            is_non_unique
+            and method == "btree"
             and keys == "is_active"
-            and (not where_norm or bool(_IS_ACTIVE_TRUE_RE.fullmatch(where_norm)))
+            and bool(where_norm)
+            and bool(_IS_ACTIVE_TRUE_RE.fullmatch(where_norm))
         )
     if expected_name == "idx_predictions_created_at_desc":
-        return method == "btree" and keys == "created_at desc" and not where_norm
+        return is_non_unique and method == "btree" and keys == "created_at desc" and not where_norm
     if expected_name == "idx_predictions_model_version":
-        return method == "btree" and keys == "model_version" and not where_norm
+        return is_non_unique and method == "btree" and keys == "model_version" and not where_norm
     if expected_name == "idx_predictions_source":
-        return method == "btree" and keys == "source" and not where_norm
+        return is_non_unique and method == "btree" and keys == "source" and not where_norm
     if expected_name == "idx_predictions_actual_class_not_null":
         return (
-            method == "btree"
+            is_non_unique
+            and method == "btree"
             and keys == "id"
             and bool(where_norm)
             and bool(_ACTUAL_CLASS_NOT_NULL_RE.fullmatch(where_norm))
         )
     if expected_name == "idx_predictions_effective_validated_desc":
         return (
-            method == "btree"
+            is_non_unique
+            and method == "btree"
             and re.fullmatch(
                 r"coalesce\(\s*validated_at\s*,\s*created_at\s*\)\s+desc\s*,\s*id\s+desc",
                 keys,
@@ -354,12 +373,14 @@ def _matches_required_index(expected_name: str, is_unique_flag: bool, indexdef: 
         )
     if expected_name == "idx_predictions_row_hash":
         return (
-            method == "btree"
+            is_non_unique
+            and method == "btree"
             and keys == "row_hash"
-            and (not where_norm or bool(_ATOM_ROW_HASH_NOT_NULL_RE.fullmatch(where_norm)))
+            and bool(where_norm)
+            and bool(_ATOM_ROW_HASH_NOT_NULL_RE.fullmatch(where_norm))
         )
     if expected_name == "idx_predictions_input_data_gin":
-        return method == "gin" and keys == "input_data" and not where_norm
+        return is_non_unique and method == "gin" and keys == "input_data" and not where_norm
     if expected_name == "uq_predictions_csv_row_hash":
         return is_unique and _has_csv_row_hash_unique_index([indexdef])
     return False
@@ -442,87 +463,115 @@ def _inspect_pg_schema_gaps(conn) -> Dict[str, Set[str]]:
         if missing_td:
             gaps["training_datasets_missing"] = missing_td
 
-    # Inspección rigurosa de índices (validez, unicidad, método, columnas y predicado)
-    if present["model_runs"] or present["predictions"]:
-        idx_rows = conn.execute(
-            text(
-                """
-                SELECT t.relname AS tablename,
-                       ic.relname AS indexname,
-                       i.indisunique,
-                       i.indisvalid,
-                       i.indisready,
-                       pg_get_indexdef(i.indexrelid) AS indexdef
-                FROM pg_index i
-                JOIN pg_class ic ON ic.oid = i.indexrelid
-                JOIN pg_class t ON t.oid = i.indrelid
-                JOIN pg_namespace n ON n.oid = t.relnamespace
-                WHERE n.nspname = current_schema()
-                  AND t.relname IN ('model_runs', 'predictions')
-                """
+    # Inspección rigurosa de índices (validez, unicidad, método, columnas, predicado y colisiones de nombre en el esquema)
+    canonical_names_sql = ", ".join(f"'{n}'" for n in sorted(CANONICAL_INDEX_OWNERS.keys()))
+    idx_rows = conn.execute(
+        text(
+            f"""
+            SELECT t.relname AS tablename,
+                   ic.relname AS indexname,
+                   i.indisunique,
+                   i.indisvalid,
+                   i.indisready,
+                   pg_get_indexdef(i.indexrelid) AS indexdef
+            FROM pg_index i
+            JOIN pg_class ic ON ic.oid = i.indexrelid
+            JOIN pg_class t ON t.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = current_schema()
+              AND (
+                  t.relname IN ('model_runs', 'predictions')
+                  OR ic.relname IN ({canonical_names_sql})
+              )
+            """
+        )
+    ).fetchall()
+
+    valid_by_table: Dict[str, List[Tuple[str, bool, str]]] = {"model_runs": [], "predictions": []}
+    named_by_table: Dict[str, Dict[str, Tuple[bool, bool, bool, str]]] = {"model_runs": {}, "predictions": {}}
+    foreign_index_owner: Dict[str, str] = {}
+
+    for row in idx_rows:
+        if len(row) < 6:
+            continue
+        tbl, idx_name, is_unique, is_valid, is_ready, idx_def = row[:6]
+        expected_owner = CANONICAL_INDEX_OWNERS.get(idx_name)
+        if expected_owner is not None and tbl != expected_owner:
+            foreign_index_owner[idx_name] = str(tbl)
+        if tbl not in named_by_table:
+            continue
+        named_by_table[tbl][idx_name] = (bool(is_unique), bool(is_valid), bool(is_ready), str(idx_def or ""))
+        if bool(is_valid) and bool(is_ready):
+            valid_by_table[tbl].append((idx_name, bool(is_unique), str(idx_def or "")))
+
+    missing_base_indexes: Set[str] = set()
+    incompatible_indexes: Set[str] = set()
+    index_name_collisions: Set[str] = set()
+
+    def _check_table_index(tbl: str, expected_name: str, is_csv_unique: bool = False) -> None:
+        # 1. ¿Existe algún índice válido con definición compatible en esta tabla?
+        has_compatible = any(
+            _matches_required_index(expected_name, uq, idef)
+            for _, uq, idef in valid_by_table[tbl]
+        )
+        # 2. Si el nombre canónico está ocupado por OTRA tabla del esquema actual, reportar colisión explícita
+        if expected_name in foreign_index_owner and not has_compatible:
+            index_name_collisions.add(
+                f"{expected_name} (ocupado por tabla '{foreign_index_owner[expected_name]}', requerido en '{tbl}')"
             )
-        ).fetchall()
-
-        valid_by_table: Dict[str, List[Tuple[str, bool, str]]] = {"model_runs": [], "predictions": []}
-        named_by_table: Dict[str, Dict[str, Tuple[bool, bool, bool, str]]] = {"model_runs": {}, "predictions": {}}
-
-        for row in idx_rows:
-            if len(row) < 6:
-                continue
-            tbl, idx_name, is_unique, is_valid, is_ready, idx_def = row[:6]
-            if tbl not in named_by_table:
-                continue
-            named_by_table[tbl][idx_name] = (bool(is_unique), bool(is_valid), bool(is_ready), str(idx_def or ""))
-            if bool(is_valid) and bool(is_ready):
-                valid_by_table[tbl].append((idx_name, bool(is_unique), str(idx_def or "")))
-
-        missing_base_indexes: Set[str] = set()
-        incompatible_indexes: Set[str] = set()
-
-        def _check_table_index(tbl: str, expected_name: str, is_csv_unique: bool = False) -> None:
-            # 1. ¿Existe algún índice válido con definición compatible en esta tabla?
-            has_compatible = any(
-                _matches_required_index(expected_name, uq, idef)
-                for _, uq, idef in valid_by_table[tbl]
-            )
-            # 2. Si existe un índice con el MISMO NOMBRE canónico pero inválido o definición incompatible,
-            #    marcarlo para DROP + recreación (CREATE INDEX IF NOT EXISTS no lo reemplazaría).
-            if expected_name in named_by_table[tbl]:
-                uq, is_v, is_r, idef = named_by_table[tbl][expected_name]
-                if not (is_v and is_r and _matches_required_index(expected_name, uq, idef)):
-                    incompatible_indexes.add(expected_name)
-                    if is_csv_unique and not has_compatible:
-                        gaps.setdefault("predictions_missing_indexes", set()).add(expected_name)
-                    elif not has_compatible:
-                        missing_base_indexes.add(expected_name)
-                    return
-            if not has_compatible:
-                if is_csv_unique:
+            return
+        # 3. Si existe un índice con el MISMO NOMBRE canónico en esta tabla pero inválido o definición incompatible,
+        #    marcarlo para DROP + recreación (CREATE INDEX IF NOT EXISTS no lo reemplazaría).
+        if expected_name in named_by_table[tbl]:
+            uq, is_v, is_r, idef = named_by_table[tbl][expected_name]
+            if not (is_v and is_r and _matches_required_index(expected_name, uq, idef)):
+                incompatible_indexes.add(expected_name)
+                if is_csv_unique and not has_compatible:
                     gaps.setdefault("predictions_missing_indexes", set()).add(expected_name)
-                else:
+                elif not has_compatible:
                     missing_base_indexes.add(expected_name)
+                return
+        if not has_compatible:
+            if is_csv_unique:
+                gaps.setdefault("predictions_missing_indexes", set()).add(expected_name)
+            else:
+                missing_base_indexes.add(expected_name)
 
-        if present["model_runs"]:
-            for idx_name in ("uq_model_runs_single_active", "idx_model_runs_is_active"):
-                _check_table_index("model_runs", idx_name)
+    if present["model_runs"]:
+        for idx_name in ("uq_model_runs_single_active", "idx_model_runs_is_active"):
+            _check_table_index("model_runs", idx_name)
+    else:
+        for idx_name in ("uq_model_runs_single_active", "idx_model_runs_is_active"):
+            if idx_name in foreign_index_owner:
+                index_name_collisions.add(
+                    f"{idx_name} (ocupado por tabla '{foreign_index_owner[idx_name]}', requerido en 'model_runs')"
+                )
 
-        if present["predictions"]:
-            for idx_name in (
-                "idx_predictions_created_at_desc",
-                "idx_predictions_model_version",
-                "idx_predictions_source",
-                "idx_predictions_actual_class_not_null",
-                "idx_predictions_effective_validated_desc",
-                "idx_predictions_row_hash",
-                "idx_predictions_input_data_gin",
-            ):
-                _check_table_index("predictions", idx_name)
-            _check_table_index("predictions", "uq_predictions_csv_row_hash", is_csv_unique=True)
+    if present["predictions"]:
+        for idx_name in (
+            "idx_predictions_created_at_desc",
+            "idx_predictions_model_version",
+            "idx_predictions_source",
+            "idx_predictions_actual_class_not_null",
+            "idx_predictions_effective_validated_desc",
+            "idx_predictions_row_hash",
+            "idx_predictions_input_data_gin",
+        ):
+            _check_table_index("predictions", idx_name)
+        _check_table_index("predictions", "uq_predictions_csv_row_hash", is_csv_unique=True)
+    else:
+        for idx_name, owner in CANONICAL_INDEX_OWNERS.items():
+            if owner == "predictions" and idx_name in foreign_index_owner:
+                index_name_collisions.add(
+                    f"{idx_name} (ocupado por tabla '{foreign_index_owner[idx_name]}', requerido en 'predictions')"
+                )
 
-        if missing_base_indexes:
-            gaps["base_indexes_missing"] = missing_base_indexes
-        if incompatible_indexes:
-            gaps["incompatible_indexes"] = incompatible_indexes
+    if missing_base_indexes:
+        gaps["base_indexes_missing"] = missing_base_indexes
+    if incompatible_indexes:
+        gaps["incompatible_indexes"] = incompatible_indexes
+    if index_name_collisions:
+        gaps["index_name_collisions"] = index_name_collisions
 
     # Inspección rigurosa de Row Level Security y políticas de acceso de servicio
     if present_tables:
@@ -619,6 +668,15 @@ def ensure_postgres_schema_migrated(engine: Engine, repo_root: Path) -> None:
         "Esquema PostgreSQL incompleto o desactualizado detectado en arranque (%s).",
         {k: sorted(v) for k, v in gaps.items()},
     )
+
+    # Colisión de nombre de índice canónico ocupado por una tabla ajena del mismo esquema:
+    # CREATE INDEX IF NOT EXISTS no podría crearlo ni debemos eliminar índices de otras tablas.
+    if gaps.get("index_name_collisions"):
+        collisions_detail = ", ".join(sorted(gaps["index_name_collisions"]))
+        raise RuntimeError(
+            "Colisión de nombres de índice en el esquema PostgreSQL actual: "
+            f"{collisions_detail}. Renombre o elimine el índice conflictivo en la tabla ajena antes de iniciar."
+        )
 
     missing_tables = gaps.get("missing_tables", set())
     incompatible_indexes = gaps.get("incompatible_indexes", set())

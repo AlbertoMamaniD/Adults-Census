@@ -29,22 +29,22 @@ UPDATE predictions
 SET validated_at = created_at
 WHERE actual_class IS NOT NULL AND validated_at IS NULL;
 
--- 3. Constraints de validación en predictions (idempotentes)
+-- 3. Constraints de validación en predictions (idempotentes, acotados a la tabla del esquema activo)
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_predictions_actual_class') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'predictions'::regclass AND conname = 'chk_predictions_actual_class') THEN
         ALTER TABLE predictions
             ADD CONSTRAINT chk_predictions_actual_class
             CHECK (actual_class IS NULL OR actual_class IN ('>50K', '<=50K'));
     END IF;
 
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_predictions_actual_income_usd') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'predictions'::regclass AND conname = 'chk_predictions_actual_income_usd') THEN
         ALTER TABLE predictions
             ADD CONSTRAINT chk_predictions_actual_income_usd
             CHECK (actual_income_usd IS NULL OR actual_income_usd >= 0.0);
     END IF;
 
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_predictions_source') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'predictions'::regclass AND conname = 'chk_predictions_source') THEN
         ALTER TABLE predictions
             ADD CONSTRAINT chk_predictions_source
             CHECK (source IN ('prediction', 'csv_upload'));
@@ -82,7 +82,7 @@ BEGIN
         EXECUTE format('ALTER TABLE training_datasets DROP CONSTRAINT %I', cname);
     END LOOP;
 
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_training_datasets_row_count_nonneg') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'training_datasets'::regclass AND conname = 'chk_training_datasets_row_count_nonneg') THEN
         ALTER TABLE training_datasets
             ADD CONSTRAINT chk_training_datasets_row_count_nonneg
             CHECK (row_count >= 0);

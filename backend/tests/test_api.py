@@ -1976,6 +1976,78 @@ class TestRobustBackendAPI(unittest.TestCase):
         row_hash_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, without_row_hash_idx))
         self.assertEqual(row_hash_gaps.get("base_indexes_missing"), {"idx_predictions_row_hash"})
 
+        # 2h. Qodo Follow-up #1 (Unique en índice ordinario): Un índice UNIQUE con nombre idx_predictions_source
+        # o idx_predictions_model_version debe rechazarse como incompatible y reemplazarse con DROP INDEX
+        unique_source_indexes = [
+            (
+                "predictions",
+                "idx_predictions_source",
+                True,
+                True,
+                True,
+                "CREATE UNIQUE INDEX idx_predictions_source ON public.predictions USING btree (source)",
+            )
+            if row[1] == "idx_predictions_source" else row
+            for row in full_valid_indexes
+        ]
+        uq_src_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, unique_source_indexes))
+        self.assertIn("idx_predictions_source", uq_src_gaps.get("incompatible_indexes", set()))
+        self.assertIn("idx_predictions_source", uq_src_gaps.get("base_indexes_missing", set()))
+
+        # 2i. Qodo Follow-up #8 (Índices parciales sin predicado WHERE): idx_predictions_row_hash e idx_model_runs_is_active
+        # sin su cláusula WHERE deben rechazarse como incompatibles y reemplazarse
+        unfiltered_partial_indexes = []
+        for row in full_valid_indexes:
+            if row[1] == "idx_predictions_row_hash":
+                unfiltered_partial_indexes.append(
+                    ("predictions", "idx_predictions_row_hash", False, True, True, "CREATE INDEX idx_predictions_row_hash ON public.predictions USING btree (row_hash)")
+                )
+            elif row[1] == "idx_model_runs_is_active":
+                unfiltered_partial_indexes.append(
+                    ("model_runs", "idx_model_runs_is_active", False, True, True, "CREATE INDEX idx_model_runs_is_active ON public.model_runs USING btree (is_active)")
+                )
+            else:
+                unfiltered_partial_indexes.append(row)
+        unfiltered_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, unfiltered_partial_indexes))
+        self.assertEqual(
+            unfiltered_gaps.get("incompatible_indexes"),
+            {"idx_predictions_row_hash", "idx_model_runs_is_active"},
+        )
+
+        # 2j. Qodo Follow-up #9 (Política en otro esquema): schema.sql debe filtrar pg_policies por schemaname = current_schema()
+        schema_sql_text = (settings.REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+        for tbl, pol in pg_migrations.EXPECTED_SERVICE_POLICIES.items():
+            self.assertIn(
+                f"schemaname = current_schema() AND tablename = '{tbl}' AND policyname = '{pol}'",
+                schema_sql_text,
+            )
+
+        # 2k. Qodo Follow-up #10 (Colisión de nombre de índice en tabla ajena): debe abortar sin intentar DROP/CREATE
+        colliding_indexes = [row for row in full_valid_indexes if row[1] != "idx_predictions_source"] + [
+            (
+                "legacy_unrelated_table",
+                "idx_predictions_source",
+                False,
+                True,
+                True,
+                "CREATE INDEX idx_predictions_source ON public.legacy_unrelated_table USING btree (source)",
+            )
+        ]
+        collision_conn = _make_fake_conn(all_cols, colliding_indexes)
+        collision_gaps = pg_migrations._inspect_pg_schema_gaps(collision_conn)
+        self.assertIn("index_name_collisions", collision_gaps)
+        self.assertTrue(any("legacy_unrelated_table" in c for c in collision_gaps["index_name_collisions"]))
+
+        fake_collision_engine = MagicMock()
+        fake_collision_engine.dialect.name = "postgresql"
+        fake_collision_engine.connect.return_value.__enter__.return_value = collision_conn
+        with patch.object(pg_migrations, "_execute_pg_sql_scripts") as mock_exec_scripts:
+            with self.assertRaises(RuntimeError) as ctx_col:
+                pg_migrations.ensure_postgres_schema_migrated(fake_collision_engine, settings.REPO_ROOT)
+            self.assertIn("legacy_unrelated_table", str(ctx_col.exception))
+            self.assertIn("idx_predictions_source", str(ctx_col.exception))
+            mock_exec_scripts.assert_not_called()
+
         # 3. Finding #5 + Follow-up #5: Validación estricta del índice único parcial CSV
         base_only_indexes = [row for row in full_valid_indexes if row[1] != "uq_predictions_csv_row_hash"]
         missing_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, base_only_indexes))
