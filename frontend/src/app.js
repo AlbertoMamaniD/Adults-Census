@@ -7,7 +7,7 @@ import { renderNavbar, updateAuthBtnState } from './components/navbar.js';
 import { renderPredictor } from './components/predictor.js';
 import { renderMetricsDashboard, loadMetricsData } from './components/metricsDashboard.js';
 import { renderHistoryTable, loadHistory } from './components/historyTable.js';
-import { renderRetrainCenter } from './components/retrainCenter.js';
+import { renderRetrainCenter, loadTrainingStats } from './components/retrainCenter.js';
 import { stateService } from './services/stateService.js';
 import { apiService } from './services/apiService.js';
 
@@ -87,6 +87,12 @@ function setupLoginModal() {
     }
   });
 
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modal && !modal.classList.contains('hidden')) {
+      window.closeLoginModal();
+    }
+  });
+
   loginForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const username = document.getElementById('login-username')?.value?.trim();
@@ -94,7 +100,13 @@ function setupLoginModal() {
     const submitBtn = document.getElementById('login-submit-btn');
     const errorMsg = document.getElementById('login-error-msg');
 
-    if (!username || !password) return;
+    if (!username || !password) {
+      if (errorMsg) {
+        errorMsg.textContent = 'Por favor ingrese su usuario y contraseña.';
+        errorMsg.classList.remove('hidden');
+      }
+      return;
+    }
 
     if (submitBtn) {
       submitBtn.disabled = true;
@@ -108,12 +120,11 @@ function setupLoginModal() {
       window.showToast('Autenticación exitosa. Privilegios concedidos.', 'success');
       window.closeLoginModal();
 
-      // Refrescar vistas que requieren permisos
-      if (stateService.activeTab === 'history') {
-        renderHistoryTable('tab-history');
-      } else if (stateService.activeTab === 'retrain') {
-        renderRetrainCenter('tab-retrain');
-      }
+      // Refrescar vistas que requieren permisos sin destruir DOM ni perder filtros activos
+      const histPane = document.getElementById('tab-history');
+      if (histPane) loadHistory(histPane, 15, null, false, true);
+      const retrainPane = document.getElementById('tab-retrain');
+      if (retrainPane) loadTrainingStats(retrainPane);
     } catch (err) {
       if (errorMsg) {
         errorMsg.textContent = err.message || 'Credenciales inválidas. Verifique usuario y contraseña.';
@@ -170,6 +181,11 @@ function setupTabRouting() {
       const metricsContainer = document.getElementById('tab-metrics');
       if (metricsContainer) {
         loadMetricsData(metricsContainer);
+      }
+    } else if (state.activeTab === 'retrain') {
+      const retrainContainer = document.getElementById('tab-retrain');
+      if (retrainContainer) {
+        loadTrainingStats(retrainContainer);
       }
     }
   });

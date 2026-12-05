@@ -1,290 +1,311 @@
 import asyncio
 import logging
+import os
 from pathlib import Path
-from typing import Optional
-import uuid
+import time
+from typing import Any, Optional, Tuple, Union
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-import pandas as pd
+from sqlalchemy import case, func, text
 from sqlalchemy.orm import Session
+
 from app.config import settings
-from app.database.connection import get_db
-from app.database.models import TrainingDataset
-from app.schemas.training import RetrainRequest, RetrainResponse, UploadDatasetResponse
+import app.database.connection as db_connection
+from app.database.connection import SessionLocal, get_db
+from app.database.models import Prediction
+from app.schemas.training import (
+    DatabaseTrainingStatsResponse,
+    RetrainRequest,
+    RetrainResponse,
+    UploadDatasetResponse,
+)
 from app.services.auth_service import get_current_user
-from app.services.retrain_service import emit_progress, normalize_column_name, run_retrain_pipeline
+from app.services.dataset_ingestion_service import (
+    MAX_FILENAME_LENGTH,
+    ingest_csv_bytes_to_db,
+)
+from app.services.ml_service import ml_service
+from app.services.retrain_service import emit_progress, run_retrain_pipeline
 
 router = APIRouter(prefix="", tags=["Entrenamiento y MLOps"])
 logger = logging.getLogger("train_routes")
 
-# Bloqueo concurrente de reentrenamiento
+# Bloqueos concurrentes en proceso (ruta rápida) + bloqueos entre workers (Qodo PR #7 Finding #6)
 _is_retraining_lock = asyncio.Lock()
+_is_uploading_lock = asyncio.Lock()
+
+PG_RETRAIN_LOCK_KEY = 742200
+PG_UPLOAD_LOCK_KEY = 742201
+
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB límite
-CHUNK_SIZE_BYTES = 1024 * 1024          # 1 MB por chunk de lectura (Finding 11)
-MAX_DATASET_ROWS = 100_000              # Límite máximo de filas para proteger memoria (Qodo Finding 1)
-MAX_DATASET_COLUMNS = 50                # Límite máximo de columnas
-MAX_CATEGORICAL_CARDINALITY = 100       # Límite de cardinalidad por columna categórica (Qodo Finding 1)
-MAX_STORAGE_FILES = 10                  # Retención máxima de datasets en disco (Qodo Finding 7)
-MAX_TOTAL_STORAGE_BYTES = 100 * 1024 * 1024  # 100 MB cuota total de uploads (Qodo Finding 7)
+CHUNK_SIZE_BYTES = 1024 * 1024          # 1 MB por chunk de lectura
 
 
-def _cleanup_storage_quota(data_dir: Path, db: Session) -> None:
-    """Aplica política de retención y cuota para datasets procesados (Qodo Finding 7)."""
+def _acquire_cross_process_lock(lock_name: str, pg_key: int, blocking: bool = False) -> Optional[Tuple[str, Any]]:
+    """
+    Adquiere un bloqueo entre procesos/workers (Qodo PR #7 Finding #6):
+      - En PostgreSQL utiliza advisory lock a nivel de sesión (`pg_try_advisory_lock` / `pg_advisory_lock`).
+      - En SQLite/local utiliza bloqueo de archivo OS (`msvcrt.LK_NBLCK`/`LK_LOCK` o `fcntl.LOCK_NB`/`LOCK_EX`).
+    Retorna un handle liberado por `_release_cross_process_lock` o `None` si no pudo adquirirse sin bloquear.
+    """
+    if db_connection.engine.dialect.name == "postgresql":
+        # AUTOCOMMIT evita mantener sesiones 'idle in transaction' durante cargas o reentrenamientos largos
+        conn = db_connection.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+        try:
+            if blocking:
+                conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": pg_key})
+                return ("pg", (conn, pg_key))
+            acquired = bool(conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": pg_key}).scalar())
+            if acquired:
+                return ("pg", (conn, pg_key))
+            conn.close()
+            return None
+        except Exception:
+            conn.close()
+            raise
+
+    lock_path = settings.ARTIFACTS_DIR / f".{lock_name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_path, "a+")
     try:
-        # 1. Eliminar archivos físicos de datasets ya marcados como 'processed' en DB
-        processed_records = db.query(TrainingDataset).filter(TrainingDataset.status == "processed").all()
-        for rec in processed_records:
-            if rec.notes:
-                p = data_dir / rec.notes
-                if p.exists() and p.name != "adult.csv":
-                    try:
-                        p.unlink()
-                        logger.info(f"Dataset procesado eliminado por política de retención: {p.name}")
-                    except Exception:
-                        pass
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if not blocking:
+                        f.close()
+                        return None
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f.fileno(), mode)
+        return ("file", f)
+    except OSError:
+        f.close()
+        return None
 
-        # 2. Controlar cuota total de archivos de carga
-        upload_files = sorted(
-            [f for f in data_dir.glob("upload_*") if f.is_file()],
-            key=lambda x: x.stat().st_mtime,
-        )
-        total_bytes = sum(f.stat().st_size for f in upload_files)
-        while (len(upload_files) > MAX_STORAGE_FILES or total_bytes > MAX_TOTAL_STORAGE_BYTES) and upload_files:
-            oldest = upload_files.pop(0)
-            total_bytes -= oldest.stat().st_size
+
+def _release_cross_process_lock(handle: Optional[Tuple[str, Any]]) -> None:
+    if not handle:
+        return
+    kind, resource = handle
+    if kind == "pg":
+        conn, pg_key = resource
+        try:
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": pg_key})
+        except Exception:
+            pass
+        finally:
             try:
-                oldest.unlink()
-                logger.info(f"Archivo antiguo de carga purgado por cuota de almacenamiento: {oldest.name}")
+                conn.close()
             except Exception:
                 pass
-    except Exception as err:
-        logger.warning(f"Aviso durante control de cuota de almacenamiento: {err}")
+    elif kind == "file":
+        f = resource
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        finally:
+            try:
+                f.close()
+            except Exception:
+                pass
 
 
-def _parse_and_validate_csv_sync(destination_path: Path) -> tuple:
-    """Valida y analiza síncronamente el archivo CSV fuera del bucle de eventos (Qodo Finding 1 y 14)."""
-    try:
-        df = pd.read_csv(destination_path)
-    except Exception as e:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Error de formato al analizar el archivo CSV: {str(e)}",
-        )
+def _is_cross_process_lock_held(lock_name: str, pg_key: int) -> bool:
+    """Comprueba sin bloquear si otro worker mantiene activo el bloqueo indicado."""
+    probe = _acquire_cross_process_lock(lock_name, pg_key, blocking=False)
+    if probe is None:
+        return True
+    _release_cross_process_lock(probe)
+    return False
 
-    row_count = len(df)
-    if row_count < 10:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"El dataset contiene muy pocos registros ({row_count} filas). Se requiere un mínimo de 10 registros para entrenamiento.",
-        )
 
-    if row_count > MAX_DATASET_ROWS:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"El dataset contiene {row_count} filas, superando el límite máximo permitido de {MAX_DATASET_ROWS}.",
-        )
+def _ingest_in_isolated_session(csv_buffer: Union[bytes, bytearray], filename: str) -> dict:
+    """Ejecuta la ingesta fila por fila en una sesión DB propia dentro del hilo trabajador sin duplicar el buffer."""
+    with SessionLocal() as thread_db:
+        return ingest_csv_bytes_to_db(csv_bytes=csv_buffer, filename=filename, db=thread_db)
 
-    if len(df.columns) > MAX_DATASET_COLUMNS:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"El dataset contiene {len(df.columns)} columnas, superando el límite máximo permitido de {MAX_DATASET_COLUMNS}.",
-        )
 
-    # Validar columnas requeridas usando la rutina compartida de normalización
-    norm_col_map = {normalize_column_name(c): c for c in df.columns}
-    required_features = {"age", "workclass", "education_num", "marital_status", "occupation", "relationship", "race", "sex", "hours_per_week"}
-    missing_features = required_features - set(norm_col_map.keys())
-    if missing_features:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"El archivo CSV carece de las siguientes columnas requeridas: {sorted(list(missing_features))}",
-        )
-
-    # Validar presencia y distribución de la columna objetivo 'income'
-    target_key = None
-    for candidate in ["income", "class", "target"]:
-        if candidate in norm_col_map:
-            target_key = candidate
-            break
-
-    if not target_key:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="El archivo CSV debe incluir obligatoriamente la columna objetivo 'income' (o 'class'/'target') con etiquetas '<=50K' y '>50K'.",
-        )
-
-    orig_target_col = norm_col_map[target_key]
-    cleaned_target = df[orig_target_col].astype(str).str.strip().str.rstrip(".")
-    classes_present = set(cleaned_target.unique())
-    unexpected_classes = classes_present - {">50K", "<=50K"}
-    if unexpected_classes or classes_present != {">50K", "<=50K"}:
-        if destination_path.exists():
-            destination_path.unlink()
-        detail_msg = (
-            f"La columna objetivo '{orig_target_col}' debe contener ambas clases ('>50K' y '<=50K'). "
-            f"Encontradas: {sorted(list(classes_present))}."
-        )
-        if unexpected_classes:
-            detail_msg += f" Contiene etiquetas no permitidas: {sorted(list(unexpected_classes))}."
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=detail_msg,
-        )
-
-    counts = cleaned_target.value_counts()
-    if counts.get(">50K", 0) < 5 or counts.get("<=50K", 0) < 5:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="El dataset debe contener al menos 5 registros de cada clase ('>50K' y '<=50K') para asegurar partición estratificada válida.",
-        )
-
-    # Validar cardinalidad categórica para proteger la memoria de OneHotEncoder (Qodo Finding 1)
-    for col in df.columns:
-        if col == orig_target_col:
-            continue
-        if df[col].dtype == object or str(df[col].dtype).startswith("category"):
-            cardinality = df[col].nunique()
-            if cardinality > MAX_CATEGORICAL_CARDINALITY:
-                if destination_path.exists():
-                    destination_path.unlink()
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"La columna categórica '{col}' supera la cardinalidad máxima permitida ({MAX_CATEGORICAL_CARDINALITY} valores únicos). Detectados: {cardinality}.",
+@router.get(
+    "/train/stats",
+    response_model=DatabaseTrainingStatsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Consultar estadísticas de registros entrenables en la BD (Autenticado)",
+    description=(
+        "Retorna el desglose en tiempo real de la tabla `predictions`: cuántos registros entraron por carga CSV, "
+        "cuántas predicciones de IA existen, cuántas fueron validadas manualmente por un humano y el total listo "
+        "para entrenamiento (`actual_class IS NOT NULL`)."
+    ),
+)
+def get_training_database_stats(
+    db: Session = Depends(get_db),
+    user: dict = Depends(get_current_user),
+):
+    row = (
+        db.query(
+            func.count(Prediction.id).label("total_records"),
+            func.sum(case((Prediction.source == "csv_upload", 1), else_=0)).label("csv_records"),
+            func.sum(case((Prediction.source == "prediction", 1), else_=0)).label("ai_predictions"),
+            func.sum(
+                case(
+                    ((Prediction.source == "prediction") & (Prediction.actual_class.isnot(None)), 1),
+                    else_=0,
                 )
+            ).label("human_validated_predictions"),
+            func.sum(case((Prediction.actual_class.isnot(None), 1), else_=0)).label("trainable_records"),
+            func.sum(case((Prediction.actual_class == ">50K", 1), else_=0)).label("trainable_positive"),
+            func.sum(case((Prediction.actual_class == "<=50K", 1), else_=0)).label("trainable_negative"),
+        )
+        .one()
+    )
 
-    return df, row_count
+    total_records = int(row.total_records or 0)
+    csv_records = int(row.csv_records or 0)
+    ai_predictions = int(row.ai_predictions or 0)
+    human_validated_predictions = int(row.human_validated_predictions or 0)
+    pending_validation_predictions = ai_predictions - human_validated_predictions
+    trainable_records = int(row.trainable_records or 0)
+    trainable_positive = int(row.trainable_positive or 0)
+    trainable_negative = int(row.trainable_negative or 0)
+
+    return DatabaseTrainingStatsResponse(
+        total_records=total_records,
+        csv_records=csv_records,
+        ai_predictions=ai_predictions,
+        human_validated_predictions=human_validated_predictions,
+        pending_validation_predictions=pending_validation_predictions,
+        trainable_records=trainable_records,
+        trainable_positive=trainable_positive,
+        trainable_negative=trainable_negative,
+    )
 
 
 @router.post(
     "/train/upload",
     response_model=UploadDatasetResponse,
     status_code=status.HTTP_200_OK,
-    summary="Cargar nuevo dataset para reentrenamiento (Autenticado)",
+    summary="Cargar CSV fila por fila directamente en la Base de Datos (Autenticado)",
     description=(
-        "Sube un archivo CSV con datos censales en streaming por bloques, valida columnas obligatorias "
-        "(tolerando nombres con puntos y guiones), verifica la variable objetivo ('income') y el balance de clases, "
-        "y registra el lote en la base de datos."
+        "Procesa el archivo CSV en memoria sin almacenar archivos en disco. Valida cada fila individualmente, "
+        "compara contra los registros existentes en la base de datos para descartar duplicados y filas inválidas, "
+        "inserta únicamente las filas válidas nuevas en la tabla `predictions` (con `predicted_class = NULL` y "
+        "`actual_class = valor real del CSV`) y devuelve el conteo exacto."
     ),
     responses={
-        200: {"description": "Dataset validado y registrado exitosamente."},
-        400: {"description": "Error en formato de archivo, columnas faltantes o datos insuficientes."},
+        200: {"description": "Archivo analizado fila por fila e ingerido directamente en la base de datos."},
+        400: {"description": "Error de formato de archivo, archivo vacío o columnas obligatorias faltantes."},
         401: {"description": "No autorizado. Token Bearer ausente o inválido."},
         413: {"description": "Archivo excede el límite de 50 MB."},
     },
 )
 async def upload_training_dataset(
-    file: UploadFile = File(..., description="Archivo CSV del dataset de entrenamiento"),
-    db: Session = Depends(get_db),
+    file: UploadFile = File(..., description="Archivo CSV con registros históricos para cargar a la base de datos"),
     user: dict = Depends(get_current_user),
 ):
-    if not file.filename or not file.filename.lower().endswith(".csv"):
+    clean_filename = Path(file.filename or "").name.strip()
+    if not clean_filename or not clean_filename.lower().endswith(".csv"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Formato inválido. Solo se admiten archivos con extensión .csv.",
         )
 
-    data_dir = settings.DATA_DIR
-    data_dir.mkdir(parents=True, exist_ok=True)
-    safe_basename = Path(file.filename).name.replace(" ", "_")
-    storage_filename = f"upload_{uuid.uuid4().hex[:12]}_{safe_basename}"
-    destination_path = data_dir / storage_filename
+    if len(clean_filename) > MAX_FILENAME_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"El nombre del archivo supera el máximo permitido de {MAX_FILENAME_LENGTH} caracteres.",
+        )
 
-    # Lectura en chunks delimitados para proteger memoria RAM (Finding 11)
-    file_size = 0
-    try:
-        with open(destination_path, "wb") as f_out:
+    # Qodo Finding #7 y PR #7 #6: Rechazar carga si hay un reentrenamiento activo (en este u otro worker)
+    if _is_retraining_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Hay un proceso de reentrenamiento en ejecución. Espere a que finalice antes de cargar nuevos datos.",
+        )
+
+    # Qodo Finding #5 y PR #7 #6: Adquirir locks en-proceso y entre-workers ANTES de leer el archivo en RAM
+    async with _is_uploading_lock:
+        if _is_retraining_lock.locked():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Hay un proceso de reentrenamiento en ejecución. Espere a que finalice antes de cargar nuevos datos.",
+            )
+
+        upload_xp_lock = await asyncio.to_thread(
+            _acquire_cross_process_lock, "mlops_upload", PG_UPLOAD_LOCK_KEY, True
+        )
+        if upload_xp_lock is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No se pudo adquirir el bloqueo de carga CSV entre workers. Intente nuevamente.",
+            )
+        try:
+            retrain_active_elsewhere = await asyncio.to_thread(
+                _is_cross_process_lock_held, "mlops_retrain", PG_RETRAIN_LOCK_KEY
+            )
+            if retrain_active_elsewhere:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Hay un proceso de reentrenamiento en ejecución en otro worker. Espere a que finalice antes de cargar nuevos datos.",
+                )
+
+            buffer = bytearray()
             while True:
                 chunk = await file.read(CHUNK_SIZE_BYTES)
                 if not chunk:
                     break
-                file_size += len(chunk)
-                if file_size > MAX_FILE_SIZE_BYTES:
-                    f_out.close()
-                    if destination_path.exists():
-                        destination_path.unlink()
+                buffer.extend(chunk)
+                if len(buffer) > MAX_FILE_SIZE_BYTES:
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"El archivo excede el tamaño máximo permitido de 50 MB.",
+                        detail="El archivo excede el tamaño máximo permitido de 50 MB.",
                     )
-                f_out.write(chunk)
-    except HTTPException:
-        raise
-    except Exception as e:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error durante la escritura del archivo en disco: {str(e)}",
-        )
 
-    if file_size == 0:
-        if destination_path.exists():
-            destination_path.unlink()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="El archivo proporcionado está vacío (0 bytes).",
-        )
+            if len(buffer) == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="El archivo proporcionado está vacío (0 bytes).",
+                )
 
-    # Análisis y validación de esquema en thread separado para no bloquear event loop (Qodo Finding 14)
-    df, row_count = await asyncio.to_thread(_parse_and_validate_csv_sync, destination_path)
+            result = await asyncio.to_thread(_ingest_in_isolated_session, buffer, clean_filename)
+        finally:
+            await asyncio.to_thread(_release_cross_process_lock, upload_xp_lock)
 
-    # Control de cuota y retención de almacenamiento (Qodo Finding 7)
-    await asyncio.to_thread(_cleanup_storage_quota, data_dir, db)
-
-    # Registrar en base de datos con nombre de almacenamiento único (Finding 2)
-    db_record = TrainingDataset(
-        filename=file.filename,
-        row_count=row_count,
-        file_size_bytes=file_size,
-        status="uploaded",
-        notes=storage_filename,
-    )
-    db.add(db_record)
-    db.commit()
-    db.refresh(db_record)
-
-    return UploadDatasetResponse(
-        status="success",
-        filename=file.filename,
-        rows_ingested=row_count,
-        dataset_id=db_record.id,
-        message="Archivo validado y registrado en training_datasets.",
-    )
+    return UploadDatasetResponse(**result)
 
 
 @router.post(
     "/retrain",
     response_model=RetrainResponse,
     status_code=status.HTTP_200_OK,
-    summary="Ejecutar reentrenamiento completo CRISP-ML(Q) (Autenticado)",
+    summary="Ejecutar entrenamiento/reentrenamiento CRISP-ML(Q) desde la Base de Datos (Autenticado)",
     description=(
-        "Dispara el pipeline asíncrono en un hilo de trabajo dedicado (off-loop) para no bloquear la API REST. "
-        "Permite seleccionar un dataset específico por ID o utiliza el último dataset subido validado."
+        "Entrena el modelo leyendo EXCLUSIVAMENTE los registros almacenados en la base de datos que cuentan con "
+        "resultado REAL confirmado (`actual_class IS NOT NULL`: filas cargadas desde CSV + predicciones validadas "
+        "a mano por un humano). Excluye estrictamente las predicciones sin validación humana y no lee archivos en disco."
     ),
     responses={
-        200: {"description": "Pipeline CRISP-ML(Q) completado y nuevo modelo activado exitosamente."},
+        200: {"description": "Pipeline CRISP-ML(Q) completado desde la base de datos."},
+        400: {"description": "Datos insuficientes en la base de datos para entrenar."},
         401: {"description": "No autorizado. Token Bearer ausente o inválido."},
-        404: {"description": "Dataset solicitado o archivo base no encontrado."},
         409: {"description": "Ya existe un proceso de reentrenamiento activo."},
         500: {"description": "Error durante el reentrenamiento."},
     },
 )
 async def trigger_retrain(
     payload: Optional[RetrainRequest] = None,
-    db: Session = Depends(get_db),
     user: dict = Depends(get_current_user),
 ):
     if _is_retraining_lock.locked():
@@ -293,88 +314,72 @@ async def trigger_retrain(
             detail="Ya existe un proceso de reentrenamiento en ejecución. Espere a que finalice.",
         )
 
-    # Determinar el archivo de dataset a utilizar (Finding 9)
-    selected_dataset_id: Optional[int] = None
-    target_csv_path: Optional[Path] = None
-
-    def _resolve_dataset_path(record: TrainingDataset) -> Optional[Path]:
-        if record.notes:
-            cand = settings.DATA_DIR / record.notes
-            if cand.exists():
-                return cand
-        for legacy_name in [f"uploaded_{record.filename}", record.filename]:
-            cand = settings.DATA_DIR / legacy_name
-            if cand.exists():
-                return cand
-        return None
-
-    if payload and payload.dataset_id is not None:
-        dataset_rec = db.query(TrainingDataset).filter(TrainingDataset.id == payload.dataset_id).first()
-        if not dataset_rec:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Dataset con ID {payload.dataset_id} no encontrado en la base de datos.",
-            )
-        candidate_path = _resolve_dataset_path(dataset_rec)
-        if not candidate_path or not candidate_path.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"El archivo físico asociado al dataset no se encontró en el servidor.",
-            )
-        selected_dataset_id = dataset_rec.id
-        target_csv_path = candidate_path
-    else:
-        # Prioridad 1: Buscar el dataset más reciente subido con estado 'uploaded' pendiente de procesamiento
-        latest_uploaded = (
-            db.query(TrainingDataset)
-            .filter(TrainingDataset.status == "uploaded")
-            .order_by(TrainingDataset.uploaded_at.desc(), TrainingDataset.id.desc())
-            .first()
+    # Qodo Finding #7: Impedir que el reentrenamiento comience mientras una ingesta CSV aún no ha hecho commit
+    if _is_uploading_lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Hay una carga de dataset CSV en progreso. Espere a que termine antes de iniciar el reentrenamiento.",
         )
-        if latest_uploaded:
-            cand_path = _resolve_dataset_path(latest_uploaded)
-            if cand_path and cand_path.exists():
-                selected_dataset_id = latest_uploaded.id
-                target_csv_path = cand_path
-                logger.info(f"Seleccionado dataset subido pendiente #{selected_dataset_id} ({target_csv_path.name}) para reentrenamiento.")
 
-        # Prioridad 2: Fallback al dataset censal base de producción (32,561 registros)
-        if target_csv_path is None:
-            base_csv = settings.DATA_DIR / "adult.csv"
-            if base_csv.exists():
-                target_csv_path = base_csv
-                logger.info(f"Seleccionado dataset base estándar ({base_csv.name}) para reentrenamiento.")
-
-    if target_csv_path is None:
-        target_csv_path = settings.DATA_DIR / "adult.csv"
-        if not target_csv_path.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Dataset base no encontrado en {target_csv_path}. Suba un archivo CSV mediante /api/v1/train/upload primero.",
-            )
+    selected_dataset_id = payload.dataset_id if payload else None
 
     async with _is_retraining_lock:
+        if _is_uploading_lock.locked():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Hay una carga de dataset CSV en progreso. Espere a que termine antes de iniciar el reentrenamiento.",
+            )
+
+        retrain_xp_lock = await asyncio.to_thread(
+            _acquire_cross_process_lock, "mlops_retrain", PG_RETRAIN_LOCK_KEY, False
+        )
+        if retrain_xp_lock is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Ya existe un proceso de reentrenamiento en ejecución en otro worker. Espere a que finalice.",
+            )
+
         try:
+            upload_active_elsewhere = await asyncio.to_thread(
+                _is_cross_process_lock_held, "mlops_upload", PG_UPLOAD_LOCK_KEY
+            )
+            if upload_active_elsewhere:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Hay una carga de dataset CSV en progreso en otro worker. Espere a que termine antes de iniciar el reentrenamiento.",
+                )
+
             # 1. Notificar inicio vía WebSocket
-            await emit_progress("preprocessing", 25, f"Iniciando ingesta y preprocesamiento de {target_csv_path.name}...")
-            await asyncio.sleep(0.1)
+            await emit_progress(
+                "preprocessing",
+                25,
+                "Consultando registros con resultado REAL confirmado en la base de datos (sin archivos CSV)...",
+            )
+            await asyncio.sleep(0.05)
 
             # 2. Entrenamiento
-            await emit_progress("training", 50, "Ajustando clasificador Gradient Boosting con validación estratificada...")
-            await asyncio.sleep(0.1)
+            await emit_progress(
+                "training",
+                50,
+                "Ajustando clasificador HistGradientBoosting con validación estratificada 80/20...",
+            )
+            await asyncio.sleep(0.05)
 
-            # 3. Pipeline de reentrenamiento offloaded a worker thread (Finding 5)
+            # 3. Pipeline de reentrenamiento offloaded a worker thread
             result = await asyncio.to_thread(
                 run_retrain_pipeline,
-                csv_path=target_csv_path,
                 dataset_id=selected_dataset_id,
             )
 
             # 4. Evaluación y calibración
-            await emit_progress("evaluating", 75, "Evaluando métricas y optimizando umbral robusto de costo...")
-            await asyncio.sleep(0.1)
+            await emit_progress(
+                "evaluating",
+                75,
+                f"Evaluando métricas sobre {result.get('training_rows_used', 0)} registros reales y calibrando umbral de costo 3:1...",
+            )
+            await asyncio.sleep(0.05)
 
-            # 5. Finalización con control de calidad (Qodo Finding 3)
+            # 5. Finalización con control de calidad CRISP-ML(Q)
             if result.get("status") in ["rejected", "superseded"]:
                 await emit_progress(
                     result["status"],
@@ -388,21 +393,44 @@ async def trigger_retrain(
                     new_model_version=result["new_model_version"],
                     updated_metrics=result["metrics"],
                     threshold=result.get("threshold", ml_service.threshold),
+                    training_rows_used=result.get("training_rows_used"),
+                    csv_rows_used=result.get("csv_rows_used"),
+                    human_validated_rows_used=result.get("human_validated_rows_used"),
                 )
 
-            await emit_progress(
-                "completed",
-                100,
-                f"Nuevo modelo {result['new_model_version']} desplegado con éxito.",
-                payload=result,
+            fallback_notice = ""
+            if result.get("metrics", {}).get("used_fallback_threshold"):
+                fallback_notice = (
+                    " [AVISO: lote reducido — se aplicó umbral de respaldo de costo mínimo; "
+                    "Precisión/Recall fuera de meta simultánea 75%/60%]."
+                )
+
+            success_msg = (
+                f"Nuevo modelo {result['new_model_version']} desplegado con éxito "
+                f"({result.get('training_rows_used', 0)} filas reales: "
+                f"{result.get('csv_rows_used', 0)} de CSV + {result.get('human_validated_rows_used', 0)} validadas a mano)."
+                f"{fallback_notice}"
             )
+            await emit_progress("completed", 100, success_msg, payload=result)
 
             return RetrainResponse(
                 status="success",
-                message="Pipeline CRISP-ML(Q) completado con éxito.",
+                message=success_msg,
                 new_model_version=result["new_model_version"],
                 updated_metrics=result["metrics"],
                 threshold=result["threshold"],
+                training_rows_used=result.get("training_rows_used"),
+                csv_rows_used=result.get("csv_rows_used"),
+                human_validated_rows_used=result.get("human_validated_rows_used"),
+            )
+        except HTTPException:
+            raise
+        except ValueError as val_err:
+            logger.warning(f"Validación de datos en reentrenamiento: {val_err}")
+            await emit_progress("error", 0, str(val_err))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(val_err),
             )
         except Exception as e:
             logger.error(f"Fallo en reentrenamiento: {e}")
@@ -411,3 +439,5 @@ async def trigger_retrain(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error durante el reentrenamiento: {str(e)}",
             )
+        finally:
+            await asyncio.to_thread(_release_cross_process_lock, retrain_xp_lock)
