@@ -1695,8 +1695,14 @@ class TestRobustBackendAPI(unittest.TestCase):
         from app import main as main_module
         from app.database import pg_migrations
 
-        def _make_fake_conn(col_rows, idx_rows):
+        def _make_fake_conn(col_rows, idx_rows, rls_rows=None, pol_rows=None):
             conn = MagicMock()
+            present_tbls = sorted({r[0] for r in col_rows})
+            if rls_rows is None:
+                rls_rows = [(t, True) for t in present_tbls]
+            if pol_rows is None:
+                pol_rows = [(t, f"service_access_{t}") for t in present_tbls]
+
             def _exec(stmt, *args, **kwargs):
                 sql_str = str(stmt)
                 res = MagicMock()
@@ -1704,6 +1710,10 @@ class TestRobustBackendAPI(unittest.TestCase):
                     res.fetchall.return_value = col_rows
                 elif "pg_indexes" in sql_str:
                     res.fetchall.return_value = idx_rows
+                elif "relrowsecurity" in sql_str:
+                    res.fetchall.return_value = rls_rows
+                elif "pg_policies" in sql_str:
+                    res.fetchall.return_value = pol_rows
                 else:
                     res.fetchall.return_value = []
                 return res
@@ -1735,15 +1745,46 @@ class TestRobustBackendAPI(unittest.TestCase):
             ("predictions", "source", "NO"),
             ("predictions", "row_hash", "YES"),
         ]
-        valid_csv_idx = [
+        full_valid_indexes = [
             (
+                "model_runs",
+                "uq_model_runs_single_active",
+                "CREATE UNIQUE INDEX uq_model_runs_single_active ON public.model_runs USING btree (is_active) WHERE (is_active = true)",
+            ),
+            (
+                "predictions",
+                "idx_predictions_created_at_desc",
+                "CREATE INDEX idx_predictions_created_at_desc ON public.predictions USING btree (created_at DESC)",
+            ),
+            (
+                "predictions",
+                "idx_predictions_model_version",
+                "CREATE INDEX idx_predictions_model_version ON public.predictions USING btree (model_version)",
+            ),
+            (
+                "predictions",
+                "idx_predictions_source",
+                "CREATE INDEX idx_predictions_source ON public.predictions USING btree (source)",
+            ),
+            (
+                "predictions",
+                "idx_predictions_effective_validated_desc",
+                "CREATE INDEX idx_predictions_effective_validated_desc ON public.predictions USING btree (COALESCE(validated_at, created_at) DESC, id DESC) WHERE (actual_class IS NOT NULL)",
+            ),
+            (
+                "predictions",
+                "idx_predictions_input_data_gin",
+                "CREATE INDEX idx_predictions_input_data_gin ON public.predictions USING gin (input_data)",
+            ),
+            (
+                "predictions",
                 "uq_predictions_csv_row_hash",
                 "CREATE UNIQUE INDEX uq_predictions_csv_row_hash ON public.predictions USING btree (row_hash) "
                 "WHERE (((source)::text = 'csv_upload'::text) AND (row_hash IS NOT NULL))",
-            )
+            ),
         ]
         partial_table_gaps = pg_migrations._inspect_pg_schema_gaps(
-            _make_fake_conn(mr_full_cols + pred_full_cols, valid_csv_idx)
+            _make_fake_conn(mr_full_cols + pred_full_cols, full_valid_indexes)
         )
         self.assertEqual(partial_table_gaps.get("missing_tables"), {"training_datasets"})
 
@@ -1757,13 +1798,13 @@ class TestRobustBackendAPI(unittest.TestCase):
             ("training_datasets", c, "NO") for c in pg_migrations.REQUIRED_TRAINING_DATASETS_COLS
         ]
         mr_gaps = pg_migrations._inspect_pg_schema_gaps(
-            _make_fake_conn(incomplete_mr_cols + pred_full_cols + td_full_cols, valid_csv_idx)
+            _make_fake_conn(incomplete_mr_cols + pred_full_cols + td_full_cols, full_valid_indexes)
         )
         self.assertEqual(mr_gaps.get("model_runs_missing"), {"is_active", "metrics"})
         fake_mr_engine = MagicMock()
         fake_mr_engine.dialect.name = "postgresql"
         fake_mr_engine.connect.return_value.__enter__.return_value = _make_fake_conn(
-            incomplete_mr_cols + pred_full_cols + td_full_cols, valid_csv_idx
+            incomplete_mr_cols + pred_full_cols + td_full_cols, full_valid_indexes
         )
         with self.assertRaises(RuntimeError) as ctx_mr:
             pg_migrations.ensure_postgres_schema_migrated(fake_mr_engine, settings.REPO_ROOT)
@@ -1771,55 +1812,76 @@ class TestRobustBackendAPI(unittest.TestCase):
         self.assertIn("is_active", str(ctx_mr.exception))
 
         # 2c. Qodo Follow-up #1: Instalación parcial (falta training_datasets + predictions heredada sin source)
-        # debe crear primero SOLO la tabla faltante, luego ejecutar migration_evaluacion_final.sql y finalmente schema.sql
-        executed_scripts = []
+        # debe ejecutar en UNA sola transacción atómica: tabla faltante -> migration_evaluacion_final.sql -> schema.sql
+        captured_batches = []
         inspect_states = iter([
             {"missing_tables": {"training_datasets"}, "predictions_missing": {"source"}, "predictions_missing_indexes": {"uq_predictions_csv_row_hash"}},
-            {"predictions_missing": {"source"}, "predictions_missing_indexes": {"uq_predictions_csv_row_hash"}},
             {},
         ])
         fake_partial_engine = MagicMock()
         fake_partial_engine.dialect.name = "postgresql"
         fake_partial_engine.connect.return_value.__enter__.return_value = MagicMock()
         with patch.object(pg_migrations, "_inspect_pg_schema_gaps", side_effect=lambda _c: next(inspect_states)), \
-             patch.object(pg_migrations, "_execute_pg_sql_script", side_effect=lambda _e, sql: executed_scripts.append(sql)):
+             patch.object(pg_migrations, "_execute_pg_sql_scripts", side_effect=lambda _e, scripts: captured_batches.append(scripts)):
             pg_migrations.ensure_postgres_schema_migrated(fake_partial_engine, settings.REPO_ROOT)
+        self.assertEqual(len(captured_batches), 1, "Todos los pasos deben ejecutarse en una única transacción atómica")
+        executed_scripts = [sql for _, sql in captured_batches[0]]
         self.assertEqual(len(executed_scripts), 3)
         self.assertIn("CREATE TABLE IF NOT EXISTS training_datasets", executed_scripts[0])
-        self.assertNotIn("idx_predictions_source", executed_scripts[0], "Paso A no debe crear índices sobre predictions heredada")
+        self.assertNotIn("idx_predictions_source", executed_scripts[0], "Paso 1 no debe crear índices sobre predictions heredada")
         self.assertIn("ADD COLUMN IF NOT EXISTS source", executed_scripts[1])
         self.assertIn("ENABLE ROW LEVEL SECURITY", executed_scripts[2])
 
-        # 2d. Qodo Final Follow-up #1: Si falla el replay final de schema.sql en Paso C, debe abortar
-        # el arranque preservando la excepción original aunque las columnas e índice CSV ya existan
-        fail_replay_states = iter([
-            {"missing_tables": {"training_datasets"}, "predictions_missing": {"source"}},
-            {"predictions_missing": {"source"}},
-            {},
-        ])
-        replay_call_idx = {"n": 0}
-        def _exec_fail_on_third(_e, _sql):
-            replay_call_idx["n"] += 1
-            if replay_call_idx["n"] == 3:
-                raise PermissionError("must be owner of table predictions for RLS")
+        # 2d. Qodo Final Follow-up #1 (Restart safety): Si faltan índices base o RLS tras un fallo de schema.sql,
+        # el primer arranque Y un segundo reinicio consecutivo deben ambos detectar los gaps, reintentar schema.sql y abortar
+        all_cols = mr_full_cols + pred_full_cols + td_full_cols
+        only_csv_idx = [row for row in full_valid_indexes if row[1] == "uq_predictions_csv_row_hash"]
+        incomplete_replay_conn = _make_fake_conn(
+            all_cols,
+            only_csv_idx,
+            rls_rows=[("model_runs", False), ("predictions", False), ("training_datasets", False)],
+            pol_rows=[],
+        )
+        replay_gaps = pg_migrations._inspect_pg_schema_gaps(incomplete_replay_conn)
+        self.assertIn("base_indexes_missing", replay_gaps)
+        self.assertIn("uq_model_runs_single_active", replay_gaps["base_indexes_missing"])
+        self.assertIn("rls_disabled_tables", replay_gaps)
+        self.assertIn("rls_missing_policies", replay_gaps)
 
-        with patch.object(pg_migrations, "_inspect_pg_schema_gaps", side_effect=lambda _c: next(fail_replay_states)), \
-             patch.object(pg_migrations, "_execute_pg_sql_script", side_effect=_exec_fail_on_third):
-            with self.assertRaises(RuntimeError) as ctx_replay:
-                pg_migrations.ensure_postgres_schema_migrated(fake_partial_engine, settings.REPO_ROOT)
-            self.assertIn("schema.sql", str(ctx_replay.exception))
-            self.assertIsInstance(ctx_replay.exception.__cause__, PermissionError)
+        fake_restart_engine = MagicMock()
+        fake_restart_engine.dialect.name = "postgresql"
+        fake_restart_engine.connect.return_value.__enter__.return_value = incomplete_replay_conn
+        replay_attempts = []
+
+        def _failing_replay(_e, scripts):
+            replay_attempts.append([lbl for lbl, _ in scripts])
+            raise PermissionError("must be owner of table predictions for RLS")
+
+        with patch.object(pg_migrations, "_execute_pg_sql_scripts", side_effect=_failing_replay):
+            # Intento 1 (arranque inicial)
+            with self.assertRaises(RuntimeError) as ctx_r1:
+                pg_migrations.ensure_postgres_schema_migrated(fake_restart_engine, settings.REPO_ROOT)
+            self.assertIsInstance(ctx_r1.exception.__cause__, PermissionError)
+            # Intento 2 (reinicio posterior contra el mismo estado sin índices base/RLS)
+            with self.assertRaises(RuntimeError) as ctx_r2:
+                pg_migrations.ensure_postgres_schema_migrated(fake_restart_engine, settings.REPO_ROOT)
+            self.assertIsInstance(ctx_r2.exception.__cause__, PermissionError)
+
+        self.assertEqual(len(replay_attempts), 2, "El reinicio debe reintentar schema.sql y nunca aceptar el esquema incompleto")
+        self.assertIn("schema.sql", replay_attempts[0])
+        self.assertIn("schema.sql", replay_attempts[1])
 
         # 3. Finding #5 + Follow-up #5: Validación estricta del índice único parcial CSV
-        all_cols = mr_full_cols + pred_full_cols + td_full_cols
-        missing_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, []))
+        base_only_indexes = [row for row in full_valid_indexes if row[1] != "uq_predictions_csv_row_hash"]
+        missing_idx_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, base_only_indexes))
         self.assertEqual(
             missing_idx_gaps.get("predictions_missing_indexes"),
             {"uq_predictions_csv_row_hash"},
         )
         # Un índice único más restrictivo (con condición extra actual_class = '>50K') NO es compatible y debe rechazarse
-        stricter_idx = [
+        stricter_idx = base_only_indexes + [
             (
+                "predictions",
                 "uq_predictions_csv_row_hash_strict",
                 "CREATE UNIQUE INDEX uq_predictions_csv_row_hash_strict ON public.predictions USING btree (row_hash) "
                 "WHERE (((source)::text = 'csv_upload'::text) AND (row_hash IS NOT NULL) AND ((actual_class)::text = '>50K'::text))",
@@ -1848,8 +1910,8 @@ class TestRobustBackendAPI(unittest.TestCase):
                 "CREATE UNIQUE INDEX uq_nn ON public.predictions USING btree (row_hash) WHERE (row_hash IS NOT NULL)"
             ])
         )
-        # Con el índice único parcial estándar de Supabase presente, no debe haber gaps
-        complete_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, valid_csv_idx))
+        # Con todos los índices base + RLS + índice único parcial estándar de Supabase, no debe haber gaps
+        complete_gaps = pg_migrations._inspect_pg_schema_gaps(_make_fake_conn(all_cols, full_valid_indexes))
         self.assertEqual(complete_gaps, {})
 
         # 4. Finding #4: Esquema heredado sin una columna de IA (ej. model_version) -> SQL debe agregarla antes de DROP NOT NULL
