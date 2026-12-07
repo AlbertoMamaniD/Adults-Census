@@ -1,7 +1,9 @@
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import logging
+import os
 import time
 import traceback
 from fastapi import FastAPI, Request, Response, status
@@ -13,6 +15,8 @@ from sqlalchemy import text
 from app.config import settings
 from app.database.connection import Base, engine, SessionLocal
 from app.database.models import ModelRun
+from app.database.pg_migrations import ensure_postgres_schema_migrated
+from app.database.sqlite_migrations import upgrade_sqlite_schema
 from app.routes import auth, history, metrics, predict, train, websocket
 from app.services.ml_service import ml_service
 
@@ -93,16 +97,28 @@ tags_metadata = [
 async def lifespan(app: FastAPI):
     logger.info("Iniciando servicio FastAPI de Precalificación Crediticia...")
     
-    # 1. Asegurar tablas si se usa SQLite local o verificar conexión con Supabase
-    try:
-        if settings.DATABASE_URL.startswith("sqlite"):
+    # 1. Asegurar tablas y migraciones idempotentes tanto en SQLite como en PostgreSQL (Qodo PR #7 Finding #1)
+    if settings.DATABASE_URL.startswith("sqlite"):
+        try:
             Base.metadata.create_all(bind=engine)
-            logger.info("Tablas locales inicializadas en SQLite.")
-        else:
+            upgrade_sqlite_schema(engine)
+            logger.info("Tablas locales inicializadas y migradas en SQLite.")
+        except Exception as e:
+            logger.warning(f"Aviso de inicialización SQLite en arranque: {e}")
+    else:
+        pg_connected = False
+        try:
             with engine.connect() as conn:
+                pg_connected = True
                 logger.info("Conexión con Supabase PostgreSQL establecida correctamente.")
-    except Exception as e:
-        logger.warning(f"Aviso de conexión a base de datos en arranque: {e}")
+        except Exception as e:
+            logger.warning(f"Aviso de conexión a base de datos en arranque: {e}")
+
+        if pg_connected:
+            # Qodo PR #7 Findings #1 y #2: La verificación y migración del esquema PostgreSQL
+            # corre fuera del probe de conexión para que cualquier fallo (inspección, I/O, DDL
+            # o esquema incompleto) aborte el arranque preservando la excepción original.
+            ensure_postgres_schema_migrated(engine, settings.REPO_ROOT)
 
     # 2. Precargar modelo en memoria y asegurar coherencia referencial en base de datos (Qodo Finding 8)
     try:
@@ -125,15 +141,10 @@ async def lifespan(app: FastAPI):
         except Exception as db_probe_err:
             logger.warning(f"Aviso al consultar versión activa en base de datos: {db_probe_err}")
 
-        # Si el manifiesto empaquetado en disco es más reciente o la DB no tiene activo, priorizarlo
-        target_version = None
-        if bundled_manifest_version:
-            if active_db_version is None or bundled_manifest_version >= active_db_version:
-                target_version = bundled_manifest_version
-            else:
-                target_version = active_db_version
-        else:
-            target_version = active_db_version
+        # Qodo Finding #3: La versión activa registrada en BD representa la decisión explícita
+        # y estable entre redespliegues (independiente del orden lexicográfico). Solo usar el
+        # manifiesto empaquetado si la BD aún no tiene ningún modelo activo registrado.
+        target_version = active_db_version if active_db_version else bundled_manifest_version
 
         # Intentar cargar la versión objetivo o el manifiesto atómico
         ml_service.load_active_model(target_version=target_version, raise_on_missing=False)
@@ -149,21 +160,46 @@ async def lifespan(app: FastAPI):
                     if db.bind.dialect.name == "postgresql":
                         db.execute(text("SELECT pg_advisory_xact_lock(742198)"))
 
-                    # Re-verificar la versión activa bajo esta coordinación
+                    # Re-verificar la versión activa bajo esta coordinación (honrando selecciones explícitas incluso anteriores)
                     current_active = db.query(ModelRun).filter(ModelRun.is_active == True).order_by(ModelRun.id.desc()).first()
                     current_active_version = current_active.model_version if current_active else None
 
                     if (
                         current_active_version is not None
                         and current_active_version != ml_service.model_version
-                        and current_active_version > ml_service.model_version
                     ):
                         logger.info(
-                            f"Detectada versión activa más reciente en base de datos: '{current_active_version}' "
-                            f"(versión cargada: '{ml_service.model_version}'). Intentando recargar..."
+                            f"Detectada versión activa explícita en base de datos: '{current_active_version}' "
+                            f"(versión cargada: '{ml_service.model_version}'). Reconciliando..."
                         )
                         target_version = current_active_version
                         ml_service.load_active_model(target_version=target_version, raise_on_missing=False)
+
+                    # Si cargamos exitosamente la versión activa de BD y el manifiesto local en disco difiere
+                    # (ej. tras un redeploy que restauró un manifiesto más nuevo), reconciliar active_version.json
+                    if (
+                        not ml_service.is_fallback
+                        and current_active_version is not None
+                        and ml_service.model_version == current_active_version
+                        and bundled_manifest_version != current_active_version
+                    ):
+                        try:
+                            reconciled_manifest = {
+                                "model_version": current_active_version,
+                                "model_file": f"model_{current_active_version}.joblib",
+                                "metadata_file": f"metadata_{current_active_version}.json",
+                                "threshold": float(ml_service.threshold),
+                                "published_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            tmp_reconcile = settings.ARTIFACTS_DIR / f"active_version_reconcile_{os.getpid()}.tmp"
+                            with open(tmp_reconcile, "w", encoding="utf-8") as mf:
+                                json.dump(reconciled_manifest, mf, indent=2)
+                            os.replace(tmp_reconcile, active_version_file)
+                            logger.info(
+                                f"Manifiesto active_version.json reconciliado con la selección activa en BD: '{current_active_version}'."
+                            )
+                        except Exception as rec_err:
+                            logger.warning(f"Aviso reconciliando active_version.json en arranque: {rec_err}")
 
                     raw_m = ml_service.metadata.get("metrics", {})
                     cm = raw_m.get("confusion_matrix", {})
@@ -196,14 +232,13 @@ async def lifespan(app: FastAPI):
                             db.add(run_entry)
                             db.commit()
                     else:
-                        # Promover y activar el nuevo modelo si es el actual o más reciente
+                        # Promover y activar solo si la BD aún no tiene activo o coincide exactamente con el modelo cargado
                         active_under_lock = db.query(ModelRun).filter(ModelRun.is_active == True).order_by(ModelRun.id.desc()).first()
                         active_version_under_lock = active_under_lock.model_version if active_under_lock else None
 
                         if (
                             active_version_under_lock is None
                             or active_version_under_lock == ml_service.model_version
-                            or ml_service.model_version >= active_version_under_lock
                         ):
                             db.query(ModelRun).filter(
                                 ModelRun.is_active == True,
@@ -229,10 +264,10 @@ async def lifespan(app: FastAPI):
                             db.commit()
                             logger.info(f"Versión de modelo '{ml_service.model_version}' verificada y activa en base de datos.")
                         else:
-                            # Se detectó un modelo activo más nuevo en BD que no pudimos cargar o que cambió
+                            # Existe una selección explícita distinta en BD que no pudimos cargar localmente
                             logger.warning(
-                                f"Existe un modelo activo más nuevo en BD ('{active_version_under_lock}'). "
-                                f"Preservándolo y entrando en modo degradado sin sobrescribir."
+                                f"Existe una selección activa distinta en BD ('{active_version_under_lock}'). "
+                                f"Preservándola y entrando en modo degradado sin sobrescribir."
                             )
                             ml_service.is_fallback = True
             except Exception as db_err:
@@ -385,6 +420,7 @@ def health_check(response: Response):
         db_status = "unavailable_or_degraded"
         db_ok = False
 
+    ml_service.sync_active_model_if_changed()
     model_ok = ml_service.model is not None
 
     if not db_ok or not model_ok:
@@ -399,7 +435,7 @@ def health_check(response: Response):
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "active_model_version": ml_service.model_version,
-        "threshold": ml_service.threshold,
+        "threshold": round(float(ml_service.threshold), 4),
         "database": db_status,
         "model_loaded": model_ok,
     }

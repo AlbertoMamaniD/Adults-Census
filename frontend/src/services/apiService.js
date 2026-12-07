@@ -89,6 +89,12 @@ class ApiService {
       }
 
       if (!response.ok) {
+        if (response.status === 401 && endpoint !== '/api/v1/auth/login' && this.token) {
+          this.setToken(null);
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('auth:logout'));
+          }
+        }
         const errorMsg = data?.detail || `Error HTTP ${response.status}: ${response.statusText}`;
         const error = new Error(typeof errorMsg === 'string' ? errorMsg : JSON.stringify(errorMsg));
         error.status = response.status;
@@ -135,28 +141,65 @@ class ApiService {
     });
   }
 
-  // 4. Métricas del Modelo Activo
+  // 4. Métricas del Modelo Activo (sin caché para reflejar cambios en tiempo real)
   async getMetrics() {
-    return this._request('/api/v1/metrics', { method: 'GET' });
+    return this._request('/api/v1/metrics', { method: 'GET', cache: 'no-store' });
   }
 
-  // 5. Historial de Predicciones
-  async getHistory(limit = 20, offset = 0, modelVersion = null) {
+  // 4b. Listar versiones de modelos entrenadas
+  async getModels() {
+    return this._request('/api/v1/models', { method: 'GET', cache: 'no-store' });
+  }
+
+  // 4c. Alternar / Activar una versión específica de modelo en tiempo real
+  async activateModel(modelVersion) {
+    return this._request(`/api/v1/models/${encodeURIComponent(modelVersion)}/activate`, {
+      method: 'POST',
+    });
+  }
+
+  // 5. Historial de Predicciones y Cargas en BD (soporta filtros por origen y validación humana)
+  async getHistory(limit = 20, offset = 0, filters = null) {
     let query = `?limit=${limit}&offset=${offset}`;
-    if (modelVersion) {
-      query += `&model_version=${encodeURIComponent(modelVersion)}`;
+    if (typeof filters === 'string' && filters) {
+      query += `&model_version=${encodeURIComponent(filters)}`;
+    } else if (filters && typeof filters === 'object') {
+      if (filters.source && filters.source !== 'all') {
+        query += `&source=${encodeURIComponent(filters.source)}`;
+      }
+      if (filters.validation_status && filters.validation_status !== 'all') {
+        query += `&validation_status=${encodeURIComponent(filters.validation_status)}`;
+      }
     }
     return this._request(`/api/v1/history${query}`, { method: 'GET' });
   }
 
-  // 6. Subida de Dataset CSV
+  // 5b. Registrar Resultado REAL validado a mano (por monto en USD o por clase directa)
+  async updateActualClass(predictionId, actualClass = null, actualIncomeUsd = null) {
+    const body = {};
+    if (actualClass) body.actual_class = actualClass;
+    if (actualIncomeUsd !== null && actualIncomeUsd !== undefined && actualIncomeUsd !== '') {
+      body.actual_income_usd = Number(actualIncomeUsd);
+    }
+    return this._request(`/api/v1/history/${encodeURIComponent(predictionId)}/actual`, {
+      method: 'PATCH',
+      body,
+    });
+  }
+
+  // 6. Estadísticas de Base de Datos para Entrenamiento
+  async getTrainingStats() {
+    return this._request('/api/v1/train/stats', { method: 'GET' });
+  }
+
+  // 6b. Subida de Dataset CSV fila por fila hacia la Base de Datos (sin archivos en disco)
   async uploadDataset(file) {
     const formData = new FormData();
     formData.append('file', file);
     return this._request('/api/v1/train/upload', {
       method: 'POST',
       body: formData,
-      timeout: 60000, // 60 segundos para subidas de archivos
+      timeout: 180000, // 3 minutos para cargas masivas (ej. 60% = 18K+ filas) hacia Supabase remoto
     });
   }
 
